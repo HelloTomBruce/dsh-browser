@@ -15,6 +15,9 @@ const CLIENT_EXTERNALS = [
   "react/jsx-runtime",
   "react-dom",
   "react-dom/client",
+  // DSH 前端宿主模块表共享的组件库(SettingsForm/SettingsValueField/Switch),
+  // 运行时由 __ModuleLoader__ 解析(与 dsh-context 同一引法),不打进产物。
+  "@deepseek-ai/dsh-client-ui-primitives",
 ];
 
 const node: UserConfig = {
