@@ -397,7 +397,9 @@ export async function launchProfile(name: string, config: BrowserConfig): Promis
     for (const channel of order) candidates.push({ ...base, channel });
     candidates.push(base); // playwright's own bundled chromium fallback
   }
-  let lastError: unknown;
+  // 聚合每个候选的失败根因:只报最后一个会把真实首因吞掉
+  // (如 chrome 候选因 profile SingletonLock 残留失败,报错却只剩 bundled 缺失)
+  const failures: string[] = [];
   for (const options of candidates) {
     try {
       if (resolved.userDataDir) {
@@ -426,13 +428,16 @@ export async function launchProfile(name: string, config: BrowserConfig): Promis
       state.channel = options.channel ?? options.executablePath ?? "bundled";
       return;
     } catch (error) {
-      lastError = error;
+      const label = options.channel ?? options.executablePath ?? "bundled";
+      const message = error instanceof Error ? error.message : String(error);
+      // 只取首行:Playwright 报错附带大段 Call log,首行已是根因
+      failures.push(`${label}: ${message.split("\n")[0]}`);
     }
   }
   throw new Error(
-    `dsh-browser: could not launch a Chromium-based browser. ` +
-      `Install one, set config executablePath, or run \`npx playwright install chromium\`. ` +
-      `Last error: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+    `dsh-browser: could not launch a Chromium-based browser (${failures.length} candidate(s) failed):\n` +
+      failures.map((f) => `  - ${f}`).join("\n") +
+      `\nInstall one, set config executablePath, or run \`npx playwright install chromium\`.`,
   );
 }
 
