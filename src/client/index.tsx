@@ -10,11 +10,18 @@ import type {} from "@deepseek-ai/dsh-client-ui-settings/client";
 import type {} from "@deepseek-ai/dsh-client-ui-slots";
 import { BrowserFloatingOverlay } from "./components/FloatingOverlay.js";
 import { BrowserSettingsSection } from "./components/SettingsSection.js";
+import { BrowserPluginConfigPage } from "./components/PluginConfigForm.js";
 import { installSettingsNavIconPatch } from "./navIcon.js";
 
 declare module "@deepseek-ai/dsh-client-ui-slots" {
   interface SlotMap {
     "shell.overlay": { kind: "list"; scope: "root" };
+    /** 侧栏「插件」页的组合包配置区(key = 包名;契约属 dsh-client-ui-plugin-manager)。 */
+    "plugins.bundle.config": {
+      kind: "keyed";
+      scope: "root";
+      owner: { view: "summary" | "page" };
+    };
   }
 }
 
@@ -53,6 +60,18 @@ export function apply(ctx: ClientContext): void {
         order: 100,
       },
       BrowserFloatingOverlay,
+    ),
+  );
+
+  // 3) 侧栏「插件」页 → 组合包详情页的配置面板(keyed slot,key = 包名)。
+  //    保存经 {base}/config → 宿主 configEditor 写回 profile patch。
+  ctx.slots.inject("plugins.bundle.config", () =>
+    ctx.slots.register(
+      {
+        name: "plugins.bundle.config",
+        key: "dsh-browser-view",
+      },
+      BrowserPluginConfigPage,
     ),
   );
 }

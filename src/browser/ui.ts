@@ -12,6 +12,7 @@ import { sessionTracer } from "./session/tracer.js";
 import { statusTool, runPanelRerun, getRerunHandler, rerunBusy } from "./tools.js";
 import { listRecordings, recordingDetail, deleteRecording } from "./recordings.js";
 import { latestRun, listRuns, renderHtmlReport } from "./reports.js";
+import { getPluginConfig, savePluginConfig } from "./config-api.js";
 import { urlPath, sendText, sendJson, readJsonBody } from "../lib/http.js";
 
 /** 展示层参数截断:单字段 JSON 超过 300 字符截断(仅用于面板轨迹显示,不进录制)。 */
@@ -295,6 +296,29 @@ export function registerBrowserApi(ctx: ReefContext, config: BrowserConfig, base
           } catch (error) {
             sendText(res, 500, `screenshot failed: ${error instanceof Error ? error.message : String(error)}`);
           }
+          return;
+        }
+        if (path === `${base}/config`) {
+          // 插件页配置面板:GET 读 override/inherited/effective;
+          // POST body { changes: { key: value | null(删除回默认) } },
+          // 校验后经平台 configEditor 持久化到 profile patch 并由 Loader 重组应用。
+          if ((req.method ?? "GET") === "POST") {
+            const body = (await readJsonBody(req).catch(() => undefined)) as
+              | { changes?: unknown }
+              | undefined;
+            if (typeof body?.changes !== "object" || body.changes === null || Array.isArray(body.changes)) {
+              sendJson(res, 400, { error: "body.changes 必须是对象(key → 值;null = 删除该键回默认)" });
+              return;
+            }
+            try {
+              const result = await savePluginConfig(ctx, body.changes as Record<string, unknown>);
+              sendJson(res, 200, result);
+            } catch (e) {
+              sendJson(res, 400, { error: e instanceof Error ? e.message : String(e) });
+            }
+            return;
+          }
+          sendJson(res, 200, getPluginConfig(ctx, config));
           return;
         }
         sendText(res, 404, "not found");

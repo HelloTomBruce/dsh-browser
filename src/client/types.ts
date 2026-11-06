@@ -80,3 +80,12 @@ export interface LatestRun {
   retries?: { attempted: number; recovered: number };
   retryOf?: string;
 }
+
+/** 插件配置视图(GET {base}/config):override = profile 层显式值,effective = 生效值。 */
+export interface PluginConfigState {
+  editable: boolean;
+  reason?: string;
+  override: Record<string, unknown>;
+  inherited: Record<string, unknown>;
+  effective: Record<string, unknown>;
+}
