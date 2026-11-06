@@ -1,7 +1,7 @@
 // dsh-browser · 客户端 — HTTP API 接口封装
 import type {
   BrowserOp, BrowserStatus, LatestRun,
-  NavHistoryItem, PendingConfirm, PendingLoginWait, PendingPick, PluginConfigState, RecordingDetail, RecordingRow,
+  NavHistoryItem, PendingConfirm, PendingLoginWait, PendingPick, RecordingDetail, RecordingRow,
 } from "./types.js";
 
 let cachedBasePath: string | null = null;
@@ -208,39 +208,5 @@ export async function deleteRecordingApi(base: string, name: string): Promise<bo
     return res.ok;
   } catch {
     return false;
-  }
-}
-
-/** 读取插件配置(插件页配置面板)。 */
-export async function fetchPluginConfig(base: string): Promise<PluginConfigState | null> {
-  try {
-    const res = await fetch(`${base}/config`, { cache: "no-store" });
-    if (!res.ok) return null;
-    const data = await res.json();
-    if (typeof data?.editable !== "boolean") return null;
-    return data as PluginConfigState;
-  } catch {
-    return null;
-  }
-}
-
-/** 保存插件配置变更(value 为 null 表示删除该键回默认)。 */
-export async function savePluginConfigApi(
-  base: string,
-  changes: Record<string, unknown>,
-): Promise<{ ok: boolean; error?: string }> {
-  try {
-    const res = await fetch(`${base}/config`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ changes }),
-    });
-    if (!res.ok) {
-      const data = (await res.json().catch(() => undefined)) as { error?: string } | undefined;
-      return { ok: false, ...(data?.error !== undefined ? { error: data.error } : { error: `HTTP ${res.status}` }) };
-    }
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
 }

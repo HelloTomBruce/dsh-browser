@@ -4,13 +4,17 @@
  *    (nav icon patched to a browser glyph by ./navIcon.ts — the shell hardcodes
  *    a gear for unknown section ids).
  * 2. "shell.overlay" -> Universal floating widget (FAB + live screenshot + modal).
+ * 3. "plugins.bundle.config" -> 插件详情页配置面板(官方 configForms 链路,
+ *    见 docs/cookbook/adding-a-settings-card 与 dsh-context 同一范式)。
  */
-import type { ClientContext } from "@deepseek-ai/dsh-client-runtime/client";
+import { createElement } from "react";
+import type { ClientContext, ConfigFormsService } from "@deepseek-ai/dsh-client-runtime/client";
 import type {} from "@deepseek-ai/dsh-client-ui-settings/client";
 import type {} from "@deepseek-ai/dsh-client-ui-slots";
 import { BrowserFloatingOverlay } from "./components/FloatingOverlay.js";
 import { BrowserSettingsSection } from "./components/SettingsSection.js";
 import { BrowserPluginConfigPage } from "./components/PluginConfigForm.js";
+import { createBrowserPrefs } from "./configStore.js";
 import { installSettingsNavIconPatch } from "./navIcon.js";
 
 declare module "@deepseek-ai/dsh-client-ui-slots" {
@@ -28,10 +32,16 @@ declare module "@deepseek-ai/dsh-client-ui-slots" {
 /** Required services (cordis fiber inject). */
 export const inject = ["slots"];
 
+/** 本插件的 Host 条目 id(cordis.patch.yml 的 `- id: browser`),即设置命名空间。 */
+const CONFIG_NS = "browser";
+/** plugins.bundle.config 的 keyed slot key = 包名。 */
+const PACKAGE_NAME = "dsh-browser-view";
+
 /**
  * Register the browser extension components:
  * 1. settings.section -> "浏览器" page in settings
  * 2. shell.overlay -> Universal floating live screenshot widget (Desktop & Web)
+ * 3. plugins.bundle.config -> 插件详情页配置面板(configForms 即时读写)
  */
 export function apply(ctx: ClientContext): void {
   // 1. Settings page with browser icon
@@ -64,14 +74,28 @@ export function apply(ctx: ClientContext): void {
   );
 
   // 3) 侧栏「插件」页 → 组合包详情页的配置面板(keyed slot,key = 包名)。
-  //    保存经 {base}/config → 宿主 configEditor 写回 profile patch。
-  ctx.slots.inject("plugins.bundle.config", () =>
-    ctx.slots.register(
-      {
-        name: "plugins.bundle.config",
-        key: "dsh-browser-view",
-      },
-      BrowserPluginConfigPage,
-    ),
-  );
+  //    官方链路:configForms.get(ns) 订阅宿主设置文档镜像;whileServed
+  //    让注册只在宿主服务该命名空间期间存在(契约见 dsh-client-ui-settings)。
+  const prefs = createBrowserPrefs();
+  ctx.inject(["configForms"], (c: ClientContext) => {
+    const forms: ConfigFormsService | undefined = c.configForms;
+    if (forms === undefined || typeof forms.get !== "function" || typeof forms.whileServed !== "function") {
+      return;
+    }
+    c.effect(() => prefs.attach(forms.get(CONFIG_NS)), "dsh-browser: config forms");
+    c.effect(
+      () =>
+        forms.whileServed([CONFIG_NS], (): (() => void) => {
+          const dispose = c.slots.inject("plugins.bundle.config", () =>
+            c.slots.register(
+              { name: "plugins.bundle.config", key: PACKAGE_NAME },
+              (ownerProps: { view: "summary" | "page" }) =>
+                createElement(BrowserPluginConfigPage, { ...ownerProps, store: prefs }),
+            ),
+          );
+          return typeof dispose === "function" ? (dispose as () => void) : () => {};
+        }),
+      "dsh-browser: plugins-page config",
+    );
+  });
 }

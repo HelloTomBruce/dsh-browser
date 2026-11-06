@@ -61,7 +61,7 @@ dsh plugin --profile web add dsh-browser-view
 
 **工具集裁剪(toolset)**:默认 `all` 注册全部工具。日常浏览/操作/人机协作为主的会话可设 `toolset: core`——只注册 25 个高频核心工具(打开/快照/查找/点击/输入/等待/断言/网络/标签/下载上传/登录等待/人工接管/审批/点选教学/诊断),`browser_record / replay / report / extract / form / profile / context / cookies` 等低频工具不注册、不占 systemPrompt 常驻 token(低频工具的录制管理界面不受影响,已有录制仍可回放,只是 agent 会话内无这些工具)。需要做回归测试或数据抓取时把配置改回 `all` 并重启 DSH 即可。
 
-**GUI 配置(免改 YAML)**:DSH 侧栏「插件」→ 打开 `dsh-browser-view` 组合包详情页,描述下方即配置面板(通道 / 无头 / userDataDir / 视口 / 超时 / toolset / 审批模式 / 截图保留)。保存经平台 configEditor 写回当前 profile 的 `cordis.patch.yml` 并由 Loader 重组——启用 HMR 的 profile 立即重载生效(运行中的浏览器会话随插件重启),未启用 HMR 时重启生效;留空/选「默认」即删除该键、回落组合包默认值。环境无 configEditor 服务(如独立 MCP 模式)时面板自动降级只读。
+**GUI 配置(免改 YAML)**:DSH 侧栏「插件」→ 打开 `dsh-browser-view` 组合包详情页,描述下方即配置面板(通道 / 无头 / userDataDir / 视口 / 超时 / 审批模式 / 截图保留)。这些字段在插件导出的 schemastery `Config` 中标记为 volatile,面板经官方 `configForms` 链路读写:改动即时写回当前 profile 的 `cordis.patch.yml` 并由 Loader 热更新——`timeoutMs` / `confirmMode` / 截图保留立即生效;`channel` / `headless` / `userDataDir` / `viewport` 属 launch 期参数,改动后当前浏览器会话自动关闭、下次工具调用按新配置冷启。输入框留空(或视口选「默认」)即删除该键、回落组合包默认值;宿主不可写时面板自动降级只读。`toolset` 影响工具注册表与 systemPrompt 常驻 token,保持 patch-only(不进面板,改后重启生效)。
 
 ## 浏览器工具
 

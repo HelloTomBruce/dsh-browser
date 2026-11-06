@@ -21,6 +21,11 @@ import { closeBrowser, sweepScreenshotDir } from "./browser/session.js";
 import { loadRecordings } from "./browser/recordings.js";
 import type { BrowserConfig } from "./browser/types.js";
 
+// 官方「即时配置表单」契约:导出 schemastery Config 后,平台 settings
+// 服务把 volatile 字段挂进共享 describe 镜像,客户端经 configForms
+// 读写(见 docs/cookbook/adding-a-settings-card);保存即时生效。
+export { Config } from "./lib/config-schema.js";
+
 export const name = "dsh-browser-view";
 // 不声明任何硬性 inject:本插件的两个消费面分布在不同进程——
 // web 宿主进程有 webServer(右下角面板 + /browser/* 路由)但没有 tools,
@@ -30,8 +35,37 @@ export const name = "dsh-browser-view";
 // 注册哪一半,因此这里留空即可在两种进程中各取所需。
 export const inject: string[] = [];
 
+/**
+ * schemastery volatile 字段到达 apply 时是 Volatile<T> 包装({ get(): T })。
+ * 解包为同名 getter 属性:按调用点读取的代码(超时、launch 选项、清扫参数)
+ * 自动看到 loader/volatile-update 之后的最新值;展开求值则得到当前快照。
+ */
+function isVolatileRef(value: unknown): value is { get(): unknown } {
+  return typeof value === "object" && value !== null && typeof (value as { get?: unknown }).get === "function";
+}
+
+function liveConfig(raw: Record<string, any>): Record<string, any> {
+  const live: Record<string, any> = {};
+  for (const key of Object.keys(raw)) {
+    const value = raw[key];
+    if (isVolatileRef(value)) {
+      Object.defineProperty(live, key, { enumerable: true, configurable: true, get: () => value.get() });
+    } else {
+      live[key] = value;
+    }
+  }
+  return live;
+}
+
 export function apply(ctx: ReefContext, rawConfig: Record<string, any>) {
-  const resolved = resolveConfig("dsh-browser-view", BROWSER_CONFIG_SCHEMA, BROWSER_DEFAULT_CONFIG, rawConfig);
+  // live 持有 volatile getter;resolveConfig 展开求值做启动期校验,装回
+  // getter 后运行期读取始终是最新值。
+  const live = liveConfig(rawConfig ?? {});
+  const resolved = resolveConfig("dsh-browser-view", BROWSER_CONFIG_SCHEMA, BROWSER_DEFAULT_CONFIG, { ...live });
+  for (const key of Object.keys(live)) {
+    const desc = Object.getOwnPropertyDescriptor(live, key);
+    if (desc?.get !== undefined) Object.defineProperty(resolved, key, desc);
+  }
   if (resolved.enabled === false) return;
   const config = resolved as BrowserConfig;
   const base = (config.basePath ?? "/browser").replace(/\/+$/, "");
@@ -78,7 +112,7 @@ export function apply(ctx: ReefContext, rawConfig: Record<string, any>) {
 
   // 2) 实时画面数据 API 与自检探针 (当 webServer 服务存在/就绪时响应式绑定)。
   const bindWebServer = (webCtx: ReefContext) => {
-    registerBrowserApi(webCtx, config, base);
+    registerBrowserApi(webCtx, base);
     const webServer =
       webCtx.get<{
         register(route: import("./lib/types.js").WebRoute): () => void;
@@ -134,7 +168,23 @@ export function apply(ctx: ReefContext, rawConfig: Record<string, any>) {
     bindWebServer(ctx);
   }
 
-  // 4) 截图目录定时清扫:每小时一次(懒清理在每次截图后已即时执行)。
+  // 4) volatile 配置热更新:channel/headless/userDataDir/viewport 这类
+  //    launch 期参数改动后,关闭当前浏览器会话,下次工具调用按新配置冷启;
+  //    timeoutMs/confirmMode/截图保留等按调用点读取的字段天然即时生效,
+  //    不惊扰进行中的会话。
+  const LAUNCH_CONFIG_KEYS = new Set(["channel", "executablePath", "headless", "userDataDir", "viewport", "profiles"]);
+  if (typeof ctx.on === "function") {
+    ctx.on("loader/volatile-update", (paths) => {
+      const changed = Array.isArray(paths) ? paths : [];
+      const relaunch = changed.some((path) => {
+        const head = Array.isArray(path) ? path[0] : path;
+        return LAUNCH_CONFIG_KEYS.has(String(head));
+      });
+      if (relaunch) void closeBrowser().catch(() => {});
+    });
+  }
+
+  // 5) 截图目录定时清扫:每小时一次(懒清理在每次截图后已即时执行)。
   const sweepTimer = setInterval(() => {
     try {
       sweepScreenshotDir({
@@ -147,7 +197,7 @@ export function apply(ctx: ReefContext, rawConfig: Record<string, any>) {
   }, 60 * 60 * 1000);
   sweepTimer.unref?.();
 
-  // 5) 插件卸载时清理浏览器会话与定时器。
+  // 6) 插件卸载时清理浏览器会话与定时器。
   ctx.effect(() => () => {
     clearInterval(sweepTimer);
     void closeBrowser().catch(() => {});
