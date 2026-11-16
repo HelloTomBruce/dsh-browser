@@ -1,6 +1,7 @@
 // dsh-browser · 浏览器工具 — 环境自检与诊断探针
-import { accessSync, constants as fsConstants, existsSync, mkdirSync, statSync, writeFileSync, unlinkSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, readlinkSync, statSync, writeFileSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve, isAbsolute } from "node:path";
+import { hostname } from "node:os";
 import type { ToolRunContext } from "../../lib/types.js";
 import type { BrowserConfig } from "../types.js";
 import { currentProfile, loadPlaywright, activePage, getPage, stateOf, profileStates } from "../session.js";
@@ -63,6 +64,70 @@ export function checkExecutable(path: string): DoctorCheck {
   };
 }
 
+/**
+ * Singleton 锁残留实例检查:Chromium 启动时会在 userDataDir 写入 SingletonLock
+ * (macOS/Linux 为指向 `<hostname>-<PID>` 的符号链接;Windows 为纯数字内容的 `lockfile`)。
+ * 若锁指向的进程仍存活,新的 launchPersistentContext 会立即退出,表现为
+ * "Target page, context or browser has been closed" —— 二进制/目录权限等静态检查
+ * 发现不了这个问题,故单独探活。导出供测试。
+ */
+export function checkSingletonLock(userDataDir: string): DoctorCheck {
+  const name = "singleton-lock";
+  const lockPath = join(userDataDir, "SingletonLock");
+  const lockFile = join(userDataDir, "lockfile");
+  let raw: string | null = null;
+  try {
+    raw = readlinkSync(lockPath); // 悬空符号链接也能读到目标
+  } catch {
+    if (existsSync(lockPath)) {
+      try {
+        raw = readFileSync(lockPath, "utf8").trim();
+      } catch {
+        /* 读不了按无锁处理 */
+      }
+    }
+  }
+  if (raw === null && existsSync(lockFile)) {
+    try {
+      raw = readFileSync(lockFile, "utf8").trim();
+    } catch {
+      /* ignore */
+    }
+  }
+  if (raw === null || raw === "") {
+    return { name, ok: true, detail: "无 Singleton 锁(无残留实例占用此 profile)" };
+  }
+
+  // 目标格式:<hostname>-<PID> 或纯数字 PID
+  const m = /^(.*)-(\d+)$/.exec(raw);
+  const pid = m ? Number(m[2]) : /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return { name, ok: true, detail: `SingletonLock 目标无法解析("${raw}"),按 stale lock 处理` };
+  }
+
+  let alive: boolean;
+  try {
+    process.kill(pid, 0);
+    alive = true;
+  } catch (e) {
+    alive = (e as NodeJS.ErrnoException)?.code === "EPERM"; // 进程存在但无权发信号,仍视为存活
+  }
+  if (!alive) {
+    return {
+      name,
+      ok: true,
+      detail: `stale lock(锁指向 PID ${pid},持有进程已不存在,下次启动 Chromium 会自动接管)`,
+    };
+  }
+  const remoteHost = m?.[1] && m[1] !== hostname() ? ` · 主机 ${m[1]}` : "";
+  return {
+    name,
+    ok: false,
+    detail: `Singleton 锁被存活进程占用:PID ${pid}${remoteHost} · ${lockPath}`,
+    advice: `这是 launchPersistentContext 启动即报 "Target page, context or browser has been closed" 的常见根因:确认 PID ${pid} 非主力浏览器后 kill -TERM ${pid} 释放锁(profile 数据保留);或改用其他 userDataDir`,
+  };
+}
+
 /** 一次性健康诊断:不启动浏览器,只做静态/本地检查。 */
 export async function doctorTool(config: BrowserConfig, _args: Record<string, any>, exec?: ToolRunContext) {
   const checks: DoctorCheck[] = [];
@@ -102,7 +167,7 @@ export async function doctorTool(config: BrowserConfig, _args: Record<string, an
     }
   }
 
-  // 2) userDataDir 可写性
+  // 2) userDataDir 可写性 + Singleton 锁残留实例
   if (config.userDataDir) {
     const w = checkWritableDir(config.userDataDir);
     checks.push({
@@ -111,6 +176,7 @@ export async function doctorTool(config: BrowserConfig, _args: Record<string, an
       detail: w.ok ? `${config.userDataDir}(登录态将持久化)` : w.detail,
       ...(!w.ok ? { advice: "确认目录存在且当前用户可写" } : {}),
     });
+    checks.push(checkSingletonLock(config.userDataDir));
   } else {
     checks.push({ name: "userDataDir", ok: true, detail: "未配置(登录态随会话,DSH 重启后失效)" });
   }

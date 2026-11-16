@@ -1,10 +1,10 @@
 // browser_doctor 纯逻辑单元测试:可执行文件检查、目录可写性检查、
 // doctorTool 输出结构(summary 统计 / 失败项带 advice / 探针注入)。
 import { describe, it, expect, beforeEach } from "vitest";
-import { mkdtempSync, rmSync, chmodSync, mkdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, rmSync, chmodSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir, hostname } from "node:os";
 import { join } from "node:path";
-import { doctorTool, checkExecutable, checkWritableDir, setDoctorProbe } from "../src/browser/tools.js";
+import { doctorTool, checkExecutable, checkWritableDir, checkSingletonLock, setDoctorProbe } from "../src/browser/tools.js";
 import type { BrowserConfig } from "../src/browser/types.js";
 
 const CONFIG: BrowserConfig = { channel: "auto", headless: true, timeoutMs: 5000 };
@@ -53,6 +53,51 @@ describe("checkExecutable", () => {
   });
 });
 
+describe("checkSingletonLock", () => {
+  it("无锁通过", () => {
+    const dir = join(tmp, "profile-empty");
+    mkdirSync(dir);
+    const r = checkSingletonLock(dir);
+    expect(r.ok).toBe(true);
+    expect(r.detail).toContain("无 Singleton 锁");
+  });
+
+  it("stale lock(持有进程已死)通过并注明自动接管", () => {
+    const dir = join(tmp, "profile-stale");
+    mkdirSync(dir);
+    symlinkSync(`${hostname()}-999999999`, join(dir, "SingletonLock"));
+    const r = checkSingletonLock(dir);
+    expect(r.ok).toBe(true);
+    expect(r.detail).toContain("stale lock");
+    expect(r.detail).toContain("999999999");
+  });
+
+  it("锁被存活进程占用(当前测试进程)失败并带 kill 建议", () => {
+    const dir = join(tmp, "profile-live");
+    mkdirSync(dir);
+    symlinkSync(`${hostname()}-${process.pid}`, join(dir, "SingletonLock"));
+    const r = checkSingletonLock(dir);
+    expect(r.ok).toBe(false);
+    expect(r.detail).toContain(String(process.pid));
+    expect(r.advice).toContain(`kill -TERM ${process.pid}`);
+  });
+
+  it("目标无法解析按 stale lock 处理(不误报)", () => {
+    const dir = join(tmp, "profile-garbage");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "SingletonLock"), "not-a-pid");
+    expect(checkSingletonLock(dir).ok).toBe(true);
+  });
+
+  it("Windows 风格纯数字 lockfile 被存活进程占用也失败", () => {
+    const dir = join(tmp, "profile-win");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "lockfile"), String(process.pid));
+    const r = checkSingletonLock(dir);
+    expect(r.ok).toBe(false);
+  });
+});
+
 describe("doctorTool", () => {
   it("全绿时 summary.ok=true,checks 覆盖关键项", async () => {
     const r = await doctorTool({ ...CONFIG, workspaceDir: tmp, executablePath: process.execPath }, {});
@@ -78,6 +123,18 @@ describe("doctorTool", () => {
     const r = await doctorTool({ ...CONFIG, workspaceDir: tmp }, {});
     const ws = (r.checks as any[]).find((c) => c.name === "workspaceDir");
     expect(ws.detail).toContain("config.workspaceDir");
+  });
+
+  it("userDataDir 被存活 Singleton 锁占用:singleton-lock 失败且 summary 转红", async () => {
+    const dir = join(tmp, "profile-live");
+    mkdirSync(dir);
+    symlinkSync(`${hostname()}-${process.pid}`, join(dir, "SingletonLock"));
+    const r = await doctorTool({ ...CONFIG, workspaceDir: tmp, userDataDir: dir, executablePath: process.execPath }, {});
+    const lock = (r.checks as any[]).find((c) => c.name === "singleton-lock");
+    expect(lock.ok).toBe(false);
+    expect(lock.advice).toBeDefined();
+    expect(r.summary.failed).toBe(1);
+    expect(r.summary.ok).toBe(false);
   });
 
   it("面板探针:注入后可达通过 / 失败报错", async () => {

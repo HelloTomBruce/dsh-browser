@@ -13,7 +13,7 @@ export function getDoctorTools(
     definePlainTool({
       name: "browser_doctor",
       description:
-        "浏览器环境健康诊断(不启动浏览器):检查可执行文件/channel、playwright-core 可用性、userDataDir 与截图/下载/基线目录写权限、工作区基准目录解析来源、当前会话状态、面板 API 可达性。环境异常(文件落错位置/浏览器起不来)时先跑本工具定位,每项失败检查附修复建议。",
+        "浏览器环境健康诊断(不启动浏览器):检查可执行文件/channel、playwright-core 可用性、userDataDir 与截图/下载/基线目录写权限、Singleton 锁残留实例探活(锁被存活进程占用会导致 persistent context 启动即报 browser has been closed)、工作区基准目录解析来源、当前会话状态、面板 API 可达性。环境异常(文件落错位置/浏览器起不来)时先跑本工具定位,每项失败检查附修复建议。",
       parameters: {
         type: "object",
         properties: {},
