@@ -109,6 +109,24 @@ export function InspectionModal({
           },
           status?.open ? `${status.title || ""} (${status.url || ""})` : "浏览器实时大屏",
         ),
+        // 会话角标:大屏画面同样标注跟随的会话(与面板缩略图一致)
+        status?.focus?.session
+          ? createElement(
+              "span",
+              {
+                style: {
+                  flex: "none",
+                  color: p.secondary,
+                  fontSize: "11px",
+                  border: `1px solid ${p.border}`,
+                  borderRadius: "999px",
+                  padding: "1px 8px",
+                  whiteSpace: "nowrap",
+                },
+              },
+              `session:${status.focus.session}`,
+            )
+          : null,
         createElement(
           "button",
           {

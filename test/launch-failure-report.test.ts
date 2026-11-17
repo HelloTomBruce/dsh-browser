@@ -2,7 +2,7 @@
 // 不得只报最后一个候选(历史缺陷:chrome 候选因 profile SingletonLock 残留失败,
 // 报错却只剩 bundled chromium 缺失,把排障引向错误方向)。
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { getProfileState, currentProfile } from "../src/browser/session.js";
+import { getProfileState, currentProfileOf } from "../src/browser/session.js";
 import type { BrowserConfig } from "../src/browser/types.js";
 
 // vi.mock 提升后同文件只有一个 factory 生效:用 vi.hoisted 共享失败文案
@@ -27,7 +27,7 @@ const BASE: BrowserConfig = { headless: true, timeoutMs: 5000 };
 
 beforeEach(() => {
   hoisted.failures = {};
-  const state = getProfileState(currentProfile);
+  const state = getProfileState(currentProfileOf());
   state.pages = new Map();
   state.tabMeta?.clear();
   state.activeId = null;
@@ -46,7 +46,7 @@ describe("启动失败聚合报错", () => {
         "browserType.launchPersistentContext: Executable doesn't exist at /cache/chromium-1254/chrome",
     };
     const { launchProfile } = await import("../src/browser/session.js");
-    const err = await launchProfile(currentProfile, {
+    const err = await launchProfile(currentProfileOf(), {
       ...BASE,
       channel: "auto",
       userDataDir: "/tmp/dsh-launch-fail-test",
@@ -67,7 +67,7 @@ describe("启动失败聚合报错", () => {
   it("显式 executablePath 单候选失败:直报该路径的错误", async () => {
     const { launchProfile } = await import("../src/browser/session.js");
     await expect(
-      launchProfile(currentProfile, { ...BASE, executablePath: "/nonexistent/browser" }),
+      launchProfile(currentProfileOf(), { ...BASE, executablePath: "/nonexistent/browser" }),
     ).rejects.toThrow(/\/nonexistent\/browser: \/nonexistent\/browser generic failure/);
   });
 
@@ -77,7 +77,7 @@ describe("启动失败聚合报错", () => {
     };
     const { launchProfile } = await import("../src/browser/session.js");
     await expect(
-      launchProfile(currentProfile, { ...BASE, channel: "chromium" }),
+      launchProfile(currentProfileOf(), { ...BASE, channel: "chromium" }),
     ).rejects.toThrow(/chromium: .*chromium-1254/);
   });
 });

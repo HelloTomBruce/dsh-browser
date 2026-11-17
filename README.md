@@ -57,6 +57,9 @@ dsh plugin --profile web add dsh-browser-view
         somFallback: true          # what 语义定位零命中时自动附 SoM 标徽截图(多模态看图后 click { mark: N })
         refReanchor: true          # SPA 路由后 ref 软失效重锚定(false = 导航即清空的旧行为)
         toolset: all              # all(默认全量 39 个)| core(高频核心集 25 个,降 systemPrompt 常驻 token)
+        scope: session            # 多会话隔离:session(默认,按调用方会话分桶)| shared(全局单桶,0.11 兼容)
+        maxBrowsers: 4            # 并发浏览器上限(超限驱逐最久空闲且无人工挂起的会话;全部不可驱逐报结构化错误)
+        idleTtlMs: 1800000        # 会话浏览器空闲回收毫秒(30 分钟;0 = 不回收;人工挂起中的会话不回收)
 ```
 
 **工具集裁剪(toolset)**:默认 `all` 注册全部工具。日常浏览/操作/人机协作为主的会话可设 `toolset: core`——只注册 25 个高频核心工具(打开/快照/查找/点击/输入/等待/断言/网络/标签/下载上传/登录等待/人工接管/审批/点选教学/诊断),`browser_record / replay / report / extract / form / profile / context / cookies` 等低频工具不注册、不占 systemPrompt 常驻 token(低频工具的录制管理界面不受影响,已有录制仍可回放,只是 agent 会话内无这些工具)。需要做回归测试或数据抓取时把配置改回 `all` 并重启 DSH 即可。
@@ -328,6 +331,30 @@ v0.8.0 起本包附带独立 MCP 入口 `dsh-browser-mcp`(stdio),DSH 之外的 M
 **与 DSH 并行运行的注意**:两者是独立进程、各自独立浏览器会话——同一持久化 `userDataDir` 会因 Chromium 单例锁让后启动者失败,截图目录相同会写入交错,并行时务必给 MCP 配独立的 `DSH_BROWSER_USER_DATA_DIR` / `DSH_BROWSER_SCREENSHOT_DIR`。
 
 **人机协作降级(Fast-fail)**:MCP 模式没有 DSH 前端面板,`confirmMode: auto` 时敏感操作与 `browser_confirm` 均**立即 fail-closed 抛错拒绝**(Fast-fail,不再无谓空转 60s);`browser_pick_element` 快速返回失败;需要人工登录或人机辅助的会话设 `DSH_BROWSER_HEADLESS=false`,用户直接在弹出的真实浏览器窗口操作。
+
+## 多会话并行(scope)
+
+v0.12 起默认 `scope: session`:同一 DSH 宿主进程内的多个会话(多对话、Agent Teams 队友)并发使用 `browser_*` 工具时,各自拥有独立的浏览器命名空间——标签表、活动标签、当前 profile、网络/访问历史、人机协作挂起状态、录制 buffer 互不可见、互不干扰。会话身份取自宿主每次工具调用携带的 `exec.agent.id`(DSH `SessionId`);会话 resume 复用同一 id,命名空间与登录态随之延续。单会话内的工具语义与返回结构零变化。
+
+| 场景 | 行为 |
+|---|---|
+| DSH 多对话 / 团队队友并发 | 天然隔离,零配置:各会话独立标签表与浏览器实例,互不抢 tab |
+| 会话 resume | 同 SessionId → 同一命名空间,登录态延续 |
+| MCP stdio(一客户端一进程) | 无 agent 上下文自动落 `shared` 桶 = 单命名空间,行为与 0.11 逐位一致,零影响 |
+| MCP Streamable HTTP 多客户端 | 按传输层会话 id(`transportSessionId`)分桶 → 真隔离 |
+| 显式 `scope: "shared"` | 全局单桶(0.11 兼容开关):多会话继续共用同一浏览器,会串台——这是明示的兼容语义,非缺陷 |
+
+**资源治理(自动生效,均可配)**:
+
+- `maxBrowsers`(默认 4):并发浏览器实例上限。新启动超限时自动驱逐「最久空闲且无人工挂起、无在途调用」的会话浏览器;全部不可驱逐时报结构化错误并列出各会话占用明细(标签数/idle/挂起状态)与出路。
+- `idleTtlMs`(默认 30 分钟,0 = 不回收):空闲会话的浏览器 60s 周期自动回收,保留会话元数据,下次调用冷启;有人工等待(登录等待/审批/点选/人工接管)挂起的会话永不回收,挂起期间不累积空闲。
+- 同 `userDataDir` 跨会话并发:第二个会话启动同一持久化目录会得到结构化错误(而非 Chromium 单例锁的玄学失败),错误内含三条出路——为并发会话配置独立的 `profiles.userDataDir`、设 `scope: "shared"` 串行共用、或让对方会话 `browser_close` 释放。
+
+**人机协作单槽**:实时画面面板同一时刻只服务一个「等待人工」的会话;第二个会话发起登录等待/审批/点选教学/人工接管时立即得到结构化错误(含占用方会话短 id),不会互相吞掉对方的挂起状态。面板实时画面跟随最近活跃会话,缩略图与大图都叠加 `session:<id8>` 角标,`browser_doctor` 的 `namespaces` 区块可回答「现在有几个会话占着浏览器、各在什么页面」。
+
+**MCP HTTP 部署建议**:Streamable HTTP 单进程多客户端部署依赖默认 `scope: session` 即可按客户端分桶;若显式设 `DSH_BROWSER_SCOPE=shared`,多客户端并发行为与 0.11 相同(会串台)。stdio 单客户端无需任何配置。跨进程并行(DSH 与独立 MCP、多个 MCP 进程)仍遵循上节指引:各自独立的 `userDataDir` / 截图目录。
+
+**环境变量(MCP 入口,零代码生效)**:`DSH_BROWSER_SCOPE` / `DSH_BROWSER_MAX_BROWSERS` / `DSH_BROWSER_IDLE_TTL_MS` 按 schema 类型自动解析(camelCase 映射已验证);`scope` / `maxBrowsers` / `idleTtlMs` 三键均为 volatile 配置,DSH 面板即时改动同样即时生效,不触发浏览器冷启。
 
 ## 开发
 

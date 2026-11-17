@@ -1,7 +1,7 @@
 // viewport 配置测试:viewportOptionOf 形状校验、launch/newPage/browser_context
 // 三条路径都把 viewport 选项注入到 Playwright context 级 API。
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { viewportOptionOf, newPage, getProfileState, currentProfile } from "../src/browser/session.js";
+import { viewportOptionOf, newPage, getProfileState, currentProfileOf } from "../src/browser/session.js";
 import { contextTool } from "../src/browser/tools.js";
 import type { BrowserConfig } from "../src/browser/types.js";
 
@@ -53,7 +53,7 @@ const BASE: BrowserConfig = { channel: "chromium", headless: true, timeoutMs: 50
 beforeEach(() => {
   hoisted.launchPersistentContextArgs.length = 0;
   hoisted.launchArgs.length = 0;
-  const state = getProfileState(currentProfile);
+  const state = getProfileState(currentProfileOf());
   state.pages = new Map();
   state.tabMeta?.clear();
   state.activeId = null;
@@ -90,7 +90,7 @@ describe("viewportOptionOf", () => {
 describe("viewport 注入启动链路", () => {
   it("持久模式:launchPersistentContext 收到 viewport 选项", async () => {
     const { launchProfile } = await import("../src/browser/session.js");
-    await launchProfile(currentProfile, {
+    await launchProfile(currentProfileOf(), {
       ...BASE,
       userDataDir: "/tmp/dsh-viewport-test",
       viewport: "window",
@@ -101,7 +101,7 @@ describe("viewport 注入启动链路", () => {
 
   it("非持久模式:browser.newPage 收到 viewport 选项(viewport 是 context 级)", async () => {
     const captured: any[] = [];
-    const state = getProfileState(currentProfile);
+    const state = getProfileState(currentProfileOf());
     state.browser = {
       newPage: async (opts: any) => {
         captured.push(opts);
@@ -115,7 +115,7 @@ describe("viewport 注入启动链路", () => {
 
   it("非持久模式缺省:newPage 不传 viewport(保持 Playwright 默认)", async () => {
     const captured: any[] = [];
-    const state = getProfileState(currentProfile);
+    const state = getProfileState(currentProfileOf());
     state.browser = {
       newPage: async (opts: any) => {
         captured.push(opts);
@@ -129,7 +129,7 @@ describe("viewport 注入启动链路", () => {
 
   it("browser_context new:newContext 收到 viewport 选项", async () => {
     const captured: any[] = [];
-    const state = getProfileState(currentProfile);
+    const state = getProfileState(currentProfileOf());
     state.browser = {
       newContext: async (opts: any) => {
         captured.push(opts);
@@ -149,7 +149,7 @@ describe("viewport 注入启动链路", () => {
   it("非法 viewport 在启动前快速失败,不被候选重试吞成「启动失败」", async () => {
     const { launchProfile } = await import("../src/browser/session.js");
     await expect(
-      launchProfile(currentProfile, { ...BASE, viewport: "fullscreen" as any }),
+      launchProfile(currentProfileOf(), { ...BASE, viewport: "fullscreen" as any }),
     ).rejects.toThrow(/config\.viewport 无效/);
     // 一个候选都不应尝试
     expect(hoisted.launchArgs.length).toBe(0);

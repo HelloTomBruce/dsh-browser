@@ -6,8 +6,8 @@ import type { ToolRunContext } from "../../lib/types.js";
 import type { BrowserConfig, FormField, TargetResolution } from "../types.js";
 import {
   getPage, activePage, pageRef, pageIdentity,
-  savedForms, lastFormFields, setLastFormFields,
-  downloadsOf, currentProfile, networkEntries,
+  savedFormsOf, lastFormFieldsOf, setLastFormFields,
+  downloadsOf, currentProfileOf, networkEntries,
   targetLocator, resolveTargetLocator, drainExternalNavWarning,
 } from "../session.js";
 import { workspaceBaseDir } from "../../lib/tools.js";
@@ -216,7 +216,7 @@ export async function clickTool(config: BrowserConfig, args: Record<string, any>
       }
     }
     const urlAfter = page.url();
-    const newRequests = networkEntries(currentProfile)
+    const newRequests = networkEntries(currentProfileOf())
       .filter((n) => n.startedAt >= effectStart)
       .slice(-10)
       .map((n) => ({ url: n.url, method: n.method, ...(n.status !== undefined ? { status: n.status } : {}) }));
@@ -479,7 +479,7 @@ export async function evalTool(config: BrowserConfig, args: Record<string, any>)
 }
 
 export async function downloadTool(config: BrowserConfig, args: Record<string, any>, exec?: ToolRunContext) {
-  let recentDownloads = downloadsOf(currentProfile);
+  let recentDownloads = downloadsOf(currentProfileOf());
   // wait:true 时以当前下载数为基线,轮询等待新下载出现,消除 browser_wait 盲等。
   if (args.wait === true) {
     const timeoutMs = Math.min(Math.max(Number(args.timeoutMs ?? 30_000) || 30_000, 1_000), 120_000);
@@ -487,7 +487,7 @@ export async function downloadTool(config: BrowserConfig, args: Record<string, a
     const deadline = Date.now() + timeoutMs;
     while (recentDownloads.length <= baseline && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 300));
-      recentDownloads = downloadsOf(currentProfile);
+      recentDownloads = downloadsOf(currentProfileOf());
     }
     if (recentDownloads.length <= baseline) {
       throw new Error(
@@ -577,8 +577,8 @@ export async function formTool(config: BrowserConfig, args: Record<string, any>)
   let fields = args.fields ?? [];
   if (!Array.isArray(fields) || fields.length === 0) {
     // 回放已保存的表单
-    if (typeof args.from === "string" && savedForms.has(args.from)) {
-      fields = savedForms.get(args.from);
+    if (typeof args.from === "string" && savedFormsOf().has(args.from)) {
+      fields = savedFormsOf().get(args.from);
     } else {
       throw new Error("fields must be a non-empty array (or pass from=<saved form name>)");
     }
@@ -608,14 +608,14 @@ export async function formTool(config: BrowserConfig, args: Record<string, any>)
 export async function formSaveTool(args: Record<string, any>) {
   let fields: FormField[] = args.fields;
   if (!Array.isArray(fields) || fields.length === 0) {
-    if (lastFormFields.length === 0) {
+    if (lastFormFieldsOf().length === 0) {
       throw new Error("no fields given and no previous browser_form to remember");
     }
-    fields = lastFormFields;
+    fields = lastFormFieldsOf();
   }
   const name = String(args.name ?? "");
   if (!name) throw new Error("name is required");
-  savedForms.set(name, fields.map((f: FormField) => ({ ...f })));
+  savedFormsOf().set(name, fields.map((f: FormField) => ({ ...f })));
   return { saved: name, fields: fields.length };
 }
 
@@ -623,7 +623,7 @@ export async function formsTool(args: Record<string, any>) {
   const action = args.action ?? "list";
   if (action === "list") {
     return {
-      forms: [...savedForms.entries()].map(([name, fields]) => ({
+      forms: [...savedFormsOf().entries()].map(([name, fields]) => ({
         name,
         fields: fields.length,
         preview: fields
@@ -635,7 +635,7 @@ export async function formsTool(args: Record<string, any>) {
   }
   if (action === "delete") {
     if (!args.name) throw new Error("name is required");
-    const existed = savedForms.delete(String(args.name));
+    const existed = savedFormsOf().delete(String(args.name));
     return { deleted: existed, name: String(args.name) };
   }
   throw new Error(`unknown forms action: ${action}`);

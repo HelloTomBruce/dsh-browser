@@ -40,6 +40,9 @@ export const BROWSER_CONFIG_SCHEMA: ConfigSchema = {
   somFallback: { type: "boolean" },
   refReanchor: { type: "boolean" },
   toolset: { type: "string", enum: ["core", "all"] },
+  scope: { type: "string", enum: ["session", "shared"] },
+  maxBrowsers: { type: "number", min: 1 },
+  idleTtlMs: { type: "number", min: 0 },
 };
 
 export const BROWSER_DEFAULT_CONFIG = {
@@ -72,4 +75,7 @@ export const BROWSER_DEFAULT_CONFIG = {
   somFallback: true, // what 语义定位零命中时自动附 SoM 标徽截图(多模态看图后 click { mark: N })
   refReanchor: true, // SPA 路由导航后 ref 软失效重锚定(按 role+name 指纹;false = 导航即清空的旧行为)
   toolset: "all", // all: 全部工具(默认);core: 只注册高频核心集,低 systemPrompt 常驻 token
+  scope: "session", // 多会话隔离(P1 默认启用):session = 按调用方会话分桶 | shared = 全局单桶(0.11 兼容开关;MCP stdio 无 agent 上下文自动落此桶)
+  maxBrowsers: 4, // 并发浏览器实例上限(超限驱逐最久空闲且无人工挂起的会话浏览器)
+  idleTtlMs: 1_800_000, // 会话浏览器空闲回收毫秒(30 分钟;0 = 不回收;人工挂起中的会话不回收)
 };

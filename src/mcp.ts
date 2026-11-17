@@ -211,6 +211,9 @@ export function createBrowserMcpServer(config: BrowserConfig): Server {
       const exec: ToolRunContext = {
         signal: extra.signal,
         cwd: process.cwd(),
+        // 传输层会话 id(Streamable HTTP 的 Mcp-Session-Id;stdio 下 undefined):
+        // scope=session 时 resolveNsKey 用它给多客户端分桶(设计文档附录 B)。
+        transportSessionId: extra.sessionId,
       };
       return executeWithTimeout(def, args, exec)
         .then((value) => {

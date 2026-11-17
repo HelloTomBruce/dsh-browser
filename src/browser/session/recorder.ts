@@ -1,60 +1,56 @@
 // dsh-browser · 会话管理 — 步骤录制、DOM 事件注入与打点
 import type { ReplayStep, SelectorHint } from "../types.js";
 import { injectWalker } from "../walker.js";
+import { nsOf } from "./namespace.js";
 
+// 录制状态类型已上移 ns-core(Namespace 容器需要);此处转发保持既有 import 路径。
+export type { TestCall } from "./namespace.js";
+import type { TestCall } from "./namespace.js";
 
-/** 已保存的录制脚本:name → 步骤数组。 */
-export const savedRecordings = new Map<string, { steps: ReplayStep[]; savedAt: number }>();
-/** 当前录制中的 buffer(非空 = 录制中)。 */
-let recordingSteps: TestCall[] | null = null;
-/** 最近一次 start→stop 的录制结果(save 优先使用;下次 start 时覆盖)。 */
-let lastRecording: TestCall[] | null = null;
+/**
+ * 已保存的录制脚本:name → 步骤数组(文件库全局共享,回放永远在调用方 ns 内执行)。
+ * sessionId 为保存时的会话命名空间 key(MCP stdio / 裸调用为 shared 时省略),
+ * 仅作溯源元数据,不参与回放路由。
+ */
+export const savedRecordings = new Map<
+  string,
+  { steps: ReplayStep[]; savedAt: number; sessionId?: string }
+>();
 
-/** 一次工具调用的记录(操作轨迹 / 录制 / 回放共用)。 */
-export interface TestCall {
-  tool: string;
-  args: Record<string, any>;
-  ok: boolean;
-  ms: number;
-  ts: number;
-  error?: string;
-  /** 录制时采集的选择器指纹(回放自愈用;register 包装层异步补齐)。 */
-  meta?: { hint?: SelectorHint; source?: "human" };
-  /** source: "human" 表示这条来自用户在浏览器中的手动操作(混合录制)。 */
-  source?: "human";
+export function isRecording(): boolean {
+  return nsOf().recording.steps !== null;
+}
+
+export function startRecording(): void {
+  const recording = nsOf().recording;
+  recording.lastRecording = null; // 新一轮录制使上一次结果失效
+  recording.steps = [];
+}
+
+export function stopRecording(): TestCall[] {
+  const recording = nsOf().recording;
+  const steps = recording.steps ?? [];
+  recording.steps = null;
+  recording.lastRecording = steps;
+  return steps;
+}
+
+/** 最近一次完整录制(start→stop)的 buffer;从未录制过返回 null(当前命名空间)。 */
+export function lastRecordingOf(): TestCall[] | null {
+  return nsOf().recording.lastRecording;
 }
 
 /** 操作轨迹(全局,记录 currentProfile;上限 500 条)。 */
 const testLog: TestCall[] = [];
 
-export function isRecording(): boolean {
-  return recordingSteps !== null;
-}
-
-export function startRecording(): void {
-  lastRecording = null; // 新一轮录制使上一次结果失效
-  recordingSteps = [];
-}
-
-export function stopRecording(): TestCall[] {
-  const steps = recordingSteps ?? [];
-  recordingSteps = null;
-  lastRecording = steps;
-  return steps;
-}
-
-/** 最近一次完整录制(start→stop)的 buffer;从未录制过返回 null。 */
-export function lastRecordingOf(): TestCall[] | null {
-  return lastRecording;
-}
-
-/** 操作轨迹追加(同时写入录制 buffer,排除 record/replay 自身)。返回存入的调用对象(供调用方补 meta)。 */
+/** 操作轨迹追加(同时写入当前命名空间的录制 buffer,排除 record/replay 自身)。返回存入的调用对象(供调用方补 meta)。 */
 export function recordCall(call: TestCall): TestCall {
   testLog.push(call);
   if (testLog.length > 500) testLog.shift();
-  if (recordingSteps !== null && call.tool !== "browser_record" && call.tool !== "browser_replay") {
-    recordingSteps.push(call);
-    if (recordingSteps.length > 500) recordingSteps.shift();
+  const recording = nsOf().recording;
+  if (recording.steps !== null && call.tool !== "browser_record" && call.tool !== "browser_replay") {
+    recording.steps.push(call);
+    if (recording.steps.length > 500) recording.steps.shift();
   }
   return call;
 }
@@ -73,17 +69,14 @@ export function clearTestLog(): void {
 /** window 上的回传 binding 名(须为合法 JS 标识符)。 */
 export const HUMAN_BINDING = "__dshBrowserHumanEvent";
 
-/** 最近一次 agent DOM 操作(点击/输入/选择)的时间戳;用于区分人手与工具回声。 */
-let lastAgentActionAt = 0;
-
 /** agent 即将/刚刚执行了 DOM 操作(register 包装层调用);1.5s 内的页内事件视为工具回声。 */
 export function noteAgentAction(): void {
-  lastAgentActionAt = Date.now();
+  nsOf().recording.lastAgentActionAt = Date.now();
 }
 
-/** 导出供测试:距上次 agent 操作是否在去重窗口内。 */
+/** 导出供测试:距上次 agent 操作是否在去重窗口内(当前命名空间)。 */
 export function agentActionRecent(now = Date.now(), windowMs = 1_500): boolean {
-  return now - lastAgentActionAt < windowMs;
+  return now - nsOf().recording.lastAgentActionAt < windowMs;
 }
 
 /**
@@ -124,7 +117,8 @@ export function humanEventToStep(payload: unknown): {
   return null;
 }
 
-/** binding 回调入站口:仅录制中生效;去重窗口内(agent 工具回声)丢弃。 */
+/** binding 回调入站口:仅录制中生效;去重窗口内(agent 工具回声)丢弃。
+ * 由 attachPage 的 binding 回调在页面归属 ns 的 ALS 上下文内调用(见 session.ts)。 */
 export function handleHumanEvent(payload: unknown): void {
   if (!isRecording()) return;
   if (agentActionRecent()) return;
@@ -222,4 +216,3 @@ export const installHumanRecorder = injectWalker<unknown, void>((_payload, w) =>
     true,
   );
 });
-

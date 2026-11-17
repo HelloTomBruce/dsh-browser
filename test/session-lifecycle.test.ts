@@ -2,7 +2,7 @@
 // browser_open 自愈换新页、tabList 附 createdAt。stub 模式照抄 context.test.ts。
 import { describe, it, expect, beforeEach } from "vitest";
 import { openTool, tabsTool } from "../src/browser/tools.js";
-import { getPage, tabList, currentProfile, getProfileState } from "../src/browser/session.js";
+import { getPage, tabList, currentProfileOf, getProfileState } from "../src/browser/session.js";
 import type { BrowserConfig } from "../src/browser/types.js";
 import type { Page } from "playwright-core";
 
@@ -54,7 +54,7 @@ function makeFakePage(url = "about:blank"): FakePage {
 }
 
 function installFakeBrowser() {
-  const state = getProfileState(currentProfile);
+  const state = getProfileState(currentProfileOf());
   state.browser = {
     newPage: async () => makeFakePage(),
     close: async () => {},
@@ -64,7 +64,7 @@ function installFakeBrowser() {
 }
 
 beforeEach(() => {
-  const state = getProfileState(currentProfile);
+  const state = getProfileState(currentProfileOf());
   state.pages = new Map();
   state.tabMeta?.clear();
   state.activeId = null;
@@ -77,7 +77,7 @@ describe("标签生命周期(僵尸页治理)", () => {
   it("外部关页自动摘除,activeId 置 null(不静默换页)", async () => {
     installFakeBrowser();
     const a = await getPage(CONFIG);
-    const state = getProfileState(currentProfile);
+    const state = getProfileState(currentProfileOf());
     expect(state.pages.size).toBe(1);
     (a as FakePage).emitClose();
     expect(state.pages.size).toBe(0);
@@ -89,7 +89,7 @@ describe("标签生命周期(僵尸页治理)", () => {
     installFakeBrowser();
     const a = await getPage(CONFIG);
     await tabsTool(CONFIG, { action: "new" });
-    const state = getProfileState(currentProfile);
+    const state = getProfileState(currentProfileOf());
     (a as FakePage).emitClose();
     expect(state.pages.size).toBe(1);
     expect(state.activeId).toBe(1);
@@ -99,7 +99,7 @@ describe("标签生命周期(僵尸页治理)", () => {
     installFakeBrowser();
     const a = (await getPage(CONFIG)) as FakePage; // id 0
     await tabsTool(CONFIG, { action: "new" }); // id 1 active
-    const state = getProfileState(currentProfile);
+    const state = getProfileState(currentProfileOf());
     state.pages.delete(0); // 模拟其他路径的手动删除(监听器未触发)
     a.emitClose(); // 迟到的 close 事件 → 监听器应因 id 已不在注册表而跳过
     expect(state.activeId).toBe(1);
@@ -110,7 +110,7 @@ describe("标签生命周期(僵尸页治理)", () => {
     installFakeBrowser();
     await getPage(CONFIG); // id 0
     await tabsTool(CONFIG, { action: "new" }); // id 1 active
-    const state = getProfileState(currentProfile);
+    const state = getProfileState(currentProfileOf());
     await tabsTool(CONFIG, { action: "close", id: 1 });
     expect(state.activeId).toBeNull();
     expect(state.pages.size).toBe(1); // 其余页保留
@@ -120,7 +120,7 @@ describe("标签生命周期(僵尸页治理)", () => {
     installFakeBrowser();
     await getPage(CONFIG); // id 0
     await tabsTool(CONFIG, { action: "new" }); // id 1 active
-    const state = getProfileState(currentProfile);
+    const state = getProfileState(currentProfileOf());
     (state.pages.get(1) as FakePage).setClosed(true); // 崩溃且 close 事件未派发
     await expect(getPage(CONFIG)).rejects.toMatchObject({ code: "activeTabClosed" });
     expect(state.pages.has(1)).toBe(false); // 僵尸已摘除
@@ -132,7 +132,7 @@ describe("标签生命周期(僵尸页治理)", () => {
     const a = await getPage(CONFIG);
     (a as FakePage).emitClose();
     const b = await getPage(CONFIG);
-    expect(getProfileState(currentProfile).pages.size).toBe(1);
+    expect(getProfileState(currentProfileOf()).pages.size).toBe(1);
     expect(b.url()).toBe("about:blank");
   });
 });
@@ -142,7 +142,7 @@ describe("browser_open 自愈", () => {
     installFakeBrowser();
     await getPage(CONFIG); // id 0
     await tabsTool(CONFIG, { action: "new" }); // id 1 active
-    const state = getProfileState(currentProfile);
+    const state = getProfileState(currentProfileOf());
     (state.pages.get(1) as FakePage).setClosed(true);
     const r = (await openTool(CONFIG, { url: "https://heal.example/" })) as any;
     expect(r).toMatchObject({ status: "ok", recovered: "new-tab", url: "https://heal.example/" });
@@ -154,7 +154,7 @@ describe("browser_open 自愈", () => {
     (a as FakePage).emitClose();
     const r = (await openTool(CONFIG, { url: "https://fresh.example/" })) as any;
     expect(r).toMatchObject({ status: "ok", url: "https://fresh.example/" });
-    expect(getProfileState(currentProfile).pages.size).toBe(1);
+    expect(getProfileState(currentProfileOf()).pages.size).toBe(1);
   });
 
   it("goto 竞态报 closed → 换新页重试一次成功", async () => {
@@ -171,7 +171,7 @@ describe("tabList 健康度", () => {
     installFakeBrowser();
     await getPage(CONFIG); // id 0
     await tabsTool(CONFIG, { action: "new" }); // id 1
-    const state = getProfileState(currentProfile);
+    const state = getProfileState(currentProfileOf());
     (state.pages.get(0) as FakePage).setClosed(true);
     const tabs = (await tabList()) as any[];
     expect(tabs.length).toBe(1);

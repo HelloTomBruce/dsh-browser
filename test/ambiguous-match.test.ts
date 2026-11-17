@@ -5,7 +5,7 @@
 // locator 按 selector 分流(弹窗探测选择器返回 0 命中,目标选择器返回配置的计数)。
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { clickTool, typeTool, pressTool, selectTool } from "../src/browser/tools.js";
-import { currentProfile, getProfileState } from "../src/browser/session.js";
+import { currentProfileOf, getProfileState } from "../src/browser/session.js";
 import type { BrowserConfig } from "../src/browser/types.js";
 import type { Locator, Page } from "playwright-core";
 
@@ -87,7 +87,7 @@ function makeFakePage(targetStub: TargetStub): Page {
 }
 
 function install(page: Page) {
-  const state = getProfileState(currentProfile);
+  const state = getProfileState(currentProfileOf());
   state.browser = { newPage: async () => page, close: async () => {} } as any;
   state.context = null;
   state.pages = new Map([[0, page]]);
@@ -96,7 +96,7 @@ function install(page: Page) {
 }
 
 beforeEach(() => {
-  const state = getProfileState(currentProfile);
+  const state = getProfileState(currentProfileOf());
   state.pages = new Map();
   state.tabMeta?.clear();
   state.activeId = null;

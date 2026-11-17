@@ -15,7 +15,7 @@ import { registerTools } from "../src/browser/register.js";
 import type { BrowserConfig } from "../src/browser/types.js";
 import type { PlainToolDefinition } from "../src/lib/types.js";
 import {
-  addNetworkEntry, clearNetwork, currentProfile, clearTestLog, savedRecordings,
+  addNetworkEntry, clearNetwork, currentProfileOf, clearTestLog, savedRecordings,
   startRecording, stopRecording, recordCall,
 } from "../src/browser/session.js";
 import { compressText } from "../src/browser/tools.js";
@@ -170,8 +170,8 @@ describe("静态契约:所有工具声明完整 outputSchema", () => {
 
 describe("browser_network 返回值契约", () => {
   it("list / failed / clear", async () => {
-    clearNetwork(currentProfile);
-    addNetworkEntry(currentProfile, {
+    clearNetwork(currentProfileOf());
+    addNetworkEntry(currentProfileOf(), {
       url: "http://127.0.0.1:7001/api/ok",
       method: "GET",
       resourceType: "xhr",
@@ -180,7 +180,7 @@ describe("browser_network 返回值契约", () => {
       startedAt: Date.now(),
       durationMs: 10,
     });
-    addNetworkEntry(currentProfile, {
+    addNetworkEntry(currentProfileOf(), {
       url: "http://127.0.0.1:7001/api/bad",
       method: "POST",
       resourceType: "fetch",
@@ -197,8 +197,8 @@ describe("browser_network 返回值契约", () => {
   });
 
   it("wait 命中时返回 matched 与真实 waitMs", async () => {
-    clearNetwork(currentProfile);
-    addNetworkEntry(currentProfile, {
+    clearNetwork(currentProfileOf());
+    addNetworkEntry(currentProfileOf(), {
       url: "http://127.0.0.1:7001/api/hit",
       method: "GET",
       resourceType: "xhr",
@@ -215,8 +215,8 @@ describe("browser_network 返回值契约", () => {
   });
 
   it("wait 超时报错附最近已见请求摘要", async () => {
-    clearNetwork(currentProfile);
-    addNetworkEntry(currentProfile, {
+    clearNetwork(currentProfileOf());
+    addNetworkEntry(currentProfileOf(), {
       url: "http://127.0.0.1:7001/api/seen",
       method: "POST",
       resourceType: "xhr",
@@ -234,8 +234,8 @@ describe("browser_network 返回值契约", () => {
   });
 
   it("stats 按 host 聚合并符合 schema", async () => {
-    clearNetwork(currentProfile);
-    addNetworkEntry(currentProfile, {
+    clearNetwork(currentProfileOf());
+    addNetworkEntry(currentProfileOf(), {
       url: "http://127.0.0.1:7001/api/a",
       method: "GET",
       resourceType: "xhr",
@@ -244,7 +244,7 @@ describe("browser_network 返回值契约", () => {
       startedAt: Date.now(),
       durationMs: 100,
     });
-    addNetworkEntry(currentProfile, {
+    addNetworkEntry(currentProfileOf(), {
       url: "http://127.0.0.1:7001/api/b",
       method: "POST",
       resourceType: "xhr",
@@ -253,7 +253,7 @@ describe("browser_network 返回值契约", () => {
       startedAt: Date.now(),
       durationMs: 300,
     });
-    addNetworkEntry(currentProfile, {
+    addNetworkEntry(currentProfileOf(), {
       url: "https://example.com/api/c",
       method: "GET",
       resourceType: "fetch",

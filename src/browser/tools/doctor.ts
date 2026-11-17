@@ -4,7 +4,8 @@ import { dirname, join, resolve, isAbsolute } from "node:path";
 import { hostname } from "node:os";
 import type { ToolRunContext } from "../../lib/types.js";
 import type { BrowserConfig } from "../types.js";
-import { currentProfile, loadPlaywright, activePage, getPage, stateOf, profileStates } from "../session.js";
+import { currentProfileOf, loadPlaywright, activePage, getPage, stateOf, profileStatesOf, namespacesOf, pendingHumanWaitKindOf } from "../session.js";
+import { nsIdleMs, shortNs, type Namespace, type NsKey } from "../session/namespace.js";
 import { workspaceBaseDir } from "../../lib/tools.js";
 
 /** 一项诊断结果(ok=false 时附 advice 修复建议)。导出供测试。 */
@@ -128,6 +129,37 @@ export function checkSingletonLock(userDataDir: string): DoctorCheck {
   };
 }
 
+/** 一个命名空间的占用快照(doctorTool 输出的 namespaces 区块;导出供测试)。 */
+export interface DoctorNamespace {
+  key: NsKey;
+  short: string;
+  currentProfile: string;
+  profiles: number;
+  tabs: number;
+  idleMs: number;
+  /** 在世浏览器的 channel(无浏览器为空串)。 */
+  channel: string;
+  /** 挂起的人工等待类型(无挂起为空串):登录等待/审批/点选教学/人工接管等待。 */
+  pending: string;
+}
+
+/** 命名空间占用快照(设计文档 6.7:doctor 能回答「现在有几个会话占着浏览器」)。 */
+function namespacesSnapshot(now: number): DoctorNamespace[] {
+  return [...namespacesOf().values()].map((ns: Namespace) => {
+    const live = [...ns.profiles.values()].find((ps) => ps.browser !== null || ps.context !== null);
+    return {
+      key: ns.key,
+      short: shortNs(ns.key),
+      currentProfile: ns.currentProfile,
+      profiles: ns.profiles.size,
+      tabs: [...ns.profiles.values()].reduce((sum, ps) => sum + ps.pages.size, 0),
+      idleMs: nsIdleMs(ns, now),
+      channel: live?.channel ?? "",
+      pending: pendingHumanWaitKindOf(ns) ?? "",
+    };
+  });
+}
+
 /** 一次性健康诊断:不启动浏览器,只做静态/本地检查。 */
 export async function doctorTool(config: BrowserConfig, _args: Record<string, any>, exec?: ToolRunContext) {
   const checks: DoctorCheck[] = [];
@@ -212,10 +244,28 @@ export async function doctorTool(config: BrowserConfig, _args: Record<string, an
   checks.push({
     name: "session",
     ok: true,
-    detail: `当前 profile "${currentProfile}"${state.browser !== null ? " 已启动浏览器" : " 浏览器未启动(首次调用工具时自动启动)"} · ${state.pages.size} 个标签 · 共 ${profileStates.size} 个 profile`,
+    detail: `当前 profile "${currentProfileOf()}"${state.browser !== null ? " 已启动浏览器" : " 浏览器未启动(首次调用工具时自动启动)"} · ${state.pages.size} 个标签 · 共 ${profileStatesOf().size} 个 profile`,
   });
 
-  // 5) 面板 API 可达性(探针由 index.ts 注入;无 webServer 的进程跳过)
+  // 5) 命名空间占用(信息性,恒 ok):多会话下的浏览器资源视图 ——
+  //    每个会话的短 id / 当前 profile / 标签数 / idle 时长 / channel / 人工挂起。
+  const now = Date.now();
+  const namespaces = namespacesSnapshot(now);
+  checks.push({
+    name: "namespaces",
+    ok: true,
+    detail:
+      namespaces.length === 0
+        ? "无活跃命名空间(会话首次调用工具时创建;scope=session 下每个对话一份)"
+        : `${namespaces.length} 个命名空间 — ${namespaces
+            .map(
+              (n) =>
+                `${n.short}(profile "${n.currentProfile}",${n.tabs} 标签,空闲 ${(n.idleMs / 1000).toFixed(0)}s${n.pending ? `,${n.pending}挂起` : ""})`,
+            )
+            .join("; ")}`,
+  });
+
+  // 6) 面板 API 可达性(探针由 index.ts 注入;无 webServer 的进程跳过)
   const basePath = config.basePath ?? "/browser";
   if (doctorProbe !== null) {
     try {
@@ -236,6 +286,7 @@ export async function doctorTool(config: BrowserConfig, _args: Record<string, an
   const failed = checks.filter((c) => !c.ok).length;
   return {
     checks,
+    namespaces,
     summary: { ok: failed === 0, passed: checks.length - failed, failed },
   };
 }

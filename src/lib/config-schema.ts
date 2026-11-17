@@ -63,4 +63,10 @@ export const Config = z.object({
   screenshotMaxAgeDays: volatileField(z.number().min(0).step(1).default(7)),
   /** 截图保留数量(0 = 不按数量清理)。 */
   screenshotMaxCount: volatileField(z.number().min(0).step(1).default(200)),
+  /** 多会话隔离:session(按调用方会话分桶,P1 默认)| shared(全局单桶,兼容旧行为)。 */
+  scope: volatileField(z.union(["session", "shared"]).default("session")),
+  /** 并发浏览器实例上限(超限驱逐最久空闲的会话浏览器)。 */
+  maxBrowsers: volatileField(z.number().min(1).step(1).default(4)),
+  /** 会话浏览器空闲回收毫秒(0 = 不回收;人工挂起中的会话不回收)。 */
+  idleTtlMs: volatileField(z.number().min(0).step(1).default(1_800_000)),
 }) as unknown as LoaderConfigSchema;

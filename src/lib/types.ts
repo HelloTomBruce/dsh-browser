@@ -23,6 +23,8 @@ export interface ReefContext {
 export interface ToolRunContext {
   signal: AbortSignal;
   agent?: {
+    /** DSH 宿主 Agent 的会话 id(SessionId);有状态插件按它分区状态(多会话隔离)。 */
+    id?: string;
     session?: {
       meta?: { cwd?: string };
     };
@@ -30,6 +32,8 @@ export interface ToolRunContext {
   /** 部分宿主直接给执行上下文挂 cwd(次于 session.meta.cwd 的候选)。 */
   cwd?: string;
   callId?: string;
+  /** MCP 传输层会话 id(Streamable HTTP 的 Mcp-Session-Id);stdio 下缺省。 */
+  transportSessionId?: string;
 }
 
 /** 规范化工具输出契约。 */

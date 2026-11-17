@@ -7,7 +7,7 @@ import {
   findPlaceholders, substituteVars, recordTool, replayTool,
 } from "../src/browser/tools.js";
 import {
-  savedRecordings, savedForms, clearTestLog, startRecording, stopRecording, recordCall,
+  savedRecordings, savedFormsOf, clearTestLog, startRecording, stopRecording, recordCall,
 } from "../src/browser/session.js";
 
 let tmpHome: string;
@@ -26,7 +26,7 @@ afterAll(() => {
 /** 收集并清空各测试文件共享的模块级状态(录制表/轨迹)。 */
 beforeEach(() => {
   for (const name of [...savedRecordings.keys()]) savedRecordings.delete(name);
-  savedForms.clear();
+  savedFormsOf().clear();
   clearTestLog();
 });
 

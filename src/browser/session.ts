@@ -1,8 +1,8 @@
 // dsh-browser · 浏览器 — 会话与标签页管理 (核心调度与门面)
 import { readdirSync, rmSync, statSync } from "node:fs";
-import { join } from "node:path";
-import type { Browser, BrowserContext, Page, Request } from "playwright-core";
-import type { BrowserConfig, ProfileState, DownloadEntry, FormField, NavEntry, RefEntry, ReplayStep, SelectorHint } from "./types.js";
+import { join, resolve } from "node:path";
+import type { Browser, Page, Request } from "playwright-core";
+import type { BrowserConfig, ProfileState, DownloadEntry, FormField, NavEntry, RefEntry, ReplayStep, SelectorHint, NetworkEntry, NamedContext } from "./types.js";
 import { injectWalker } from "./walker.js";
 
 export * from "./session/cache.js";
@@ -16,61 +16,62 @@ import { clearPageRefs, clearPageMarks, bumpPageNav, markStableNav, noteExternal
 import { HUMAN_BINDING, handleHumanEvent, installHumanRecorder } from "./session/recorder.js";
 import { sessionTracer } from "./session/tracer.js";
 import { screencastManager } from "./session/screencast.js";
+import { nsOf, nsRegistryOf, runInNs, currentNsKey, shortNs, userDataDirOwnersOf, hasPendingHumanWait, nsIdleMs, type Namespace, type NsKey } from "./session/namespace.js";
 
-/** 当前活动 profile 名(默认 "default")。 */
-export let currentProfile = "default";
-/** 多配置文件浏览器会话:name → 会话状态。 */
-export const profileStates = new Map<string, ProfileState>();
-/** 最近下载记录 [{ download, suggestedFilename, at }](按 profile 名隔离)。 */
-const downloadsByProfile = new Map<string, DownloadEntry[]>();
-/** 页面访问历史(按 profile 名隔离)。不随 closeBrowser 清空,DSH 重启才重置。 */
-const historyByProfile = new Map<string, NavEntry[]>();
-/** 已保存的表单回放:name → fields 数组。 */
-export const savedForms = new Map<string, FormField[]>();
-/** 最近一次 browser_form 填充的字段(供 browser_form_save 无参保存)。 */
-export let lastFormFields: FormField[] = [];
+// ---------------------------------------------------------------------------
+// 会话命名空间(多会话隔离):模块级单例状态已迁入 Namespace(ns-core,
+// 见 docs/design/multi-session-isolation.md)。本文件所有门面函数经 nsOf()
+// 解析当前调用方命名空间;scope=shared 或无 agent 上下文(MCP stdio)时
+// 全部落 shared 桶 = 0.11 全局单例行为。
+// ---------------------------------------------------------------------------
 
-
-/** 网络请求/响应记录。 */
-export interface NetworkEntry {
-  url: string;
-  method: string;
-  resourceType: string;
-  status?: number;
-  ok?: boolean;
-  failed?: boolean;
-  error?: string;
-  startedAt: number;
-  durationMs?: number;
-  /** 请求体(截断,默认记录)。 */
-  postData?: string | null;
-  /** 响应体(截断,默认记录;SSE 与大响应跳过)。 */
-  body?: string | null;
+/** 当前命名空间的当前 profile 名(多会话时各会话独立;原模块级 currentProfile)。 */
+export function currentProfileOf(key?: NsKey): string {
+  return nsOf(key).currentProfile;
 }
 
-const networkByProfile = new Map<string, NetworkEntry[]>();
-
-function networkOf(name: string): NetworkEntry[] {
-  let list = networkByProfile.get(name);
-  if (list === undefined) {
-    list = [];
-    networkByProfile.set(name, list);
-  }
-  return list;
+/** 当前命名空间的 profile 状态表(原模块级 profileStates 导出)。 */
+export function profileStatesOf(key?: NsKey): Map<string, ProfileState> {
+  return nsOf(key).profiles;
 }
 
-export function networkEntries(name: string): NetworkEntry[] {
-  return networkOf(name);
+/** 全部命名空间注册表(遍历面:doctor / Reaper / 全量清理)。 */
+export function namespacesOf(): Map<NsKey, Namespace> {
+  return nsRegistryOf();
 }
 
-export function addNetworkEntry(profile: string, entry: NetworkEntry): void {
-  const list = networkOf(profile);
+/** 当前命名空间某 profile 的下载记录(原 downloadsByProfile)。 */
+export function downloadsOf(name: string, ns: Namespace = nsOf()): DownloadEntry[] {
+  return getProfileState(name, ns).downloads;
+}
+
+/** 当前命名空间某 profile 的访问历史(原 historyByProfile)。 */
+export function historyOf(name: string, ns: Namespace = nsOf()): NavEntry[] {
+  return getProfileState(name, ns).history;
+}
+
+/** 当前命名空间的已保存表单回放(原模块级 savedForms)。 */
+export function savedFormsOf(key?: NsKey): Map<string, FormField[]> {
+  return nsOf(key).savedForms;
+}
+
+/** 当前命名空间最近一次 browser_form 填充的字段(原模块级 lastFormFields)。 */
+export function lastFormFieldsOf(key?: NsKey): FormField[] {
+  return nsOf(key).lastFormFields;
+}
+
+export function networkEntries(name: string, ns: Namespace = nsOf()): NetworkEntry[] {
+  return getProfileState(name, ns).network;
+}
+
+export function addNetworkEntry(profile: string, entry: NetworkEntry, ns: Namespace = nsOf()): void {
+  const list = getProfileState(profile, ns).network;
   list.push(entry);
   if (list.length > 500) list.shift();
 }
 
-export function clearNetwork(profile: string): void {
-  networkByProfile.delete(profile);
+export function clearNetwork(profile: string, ns: Namespace = nsOf()): void {
+  getProfileState(profile, ns).network = [];
 }
 
 export function profileConfig(config: BrowserConfig, name: string): BrowserConfig {
@@ -83,37 +84,32 @@ export function profileConfig(config: BrowserConfig, name: string): BrowserConfi
   };
 }
 
-export function getProfileState(name: string): ProfileState {
-  let state = profileStates.get(name);
+export function getProfileState(name: string, ns: Namespace = nsOf()): ProfileState {
+  let state = ns.profiles.get(name);
   if (state === undefined) {
-    state = { browser: null, context: null, persistent: false, pages: new Map(), activeId: null, counter: 0 };
-    profileStates.set(name, state);
+    state = {
+      browser: null,
+      context: null,
+      persistent: false,
+      pages: new Map(),
+      activeId: null,
+      counter: 0,
+      downloads: [],
+      history: [],
+      network: [],
+      consoleLogs: [],
+      failedRequests: [],
+      traces: [],
+      activeStep: null,
+    };
+    ns.profiles.set(name, state);
   }
   return state;
 }
 
-export function downloadsOf(name: string): DownloadEntry[] {
-  let list = downloadsByProfile.get(name);
-  if (list === undefined) {
-    list = [];
-    downloadsByProfile.set(name, list);
-  }
-  return list;
-}
-
-/** 某 profile 的访问历史(按时间先后)。 */
-export function historyOf(name: string): NavEntry[] {
-  let list = historyByProfile.get(name);
-  if (list === undefined) {
-    list = [];
-    historyByProfile.set(name, list);
-  }
-  return list;
-}
-
 /** 把一次主 frame 导航记入该 profile 的访问历史(去重 + 上限 50 条)。 */
-function recordNav(profile: string, url: string): NavEntry {
-  const list = historyOf(profile);
+function recordNav(ns: Namespace, profile: string, url: string): NavEntry {
+  const list = historyOf(profile, ns);
   const last = list[list.length - 1];
   if (last !== undefined && last.url === url) {
     last.ts = Date.now(); // 同 URL 重载:刷新时间戳
@@ -173,21 +169,25 @@ const DOM_COMPAT_SCRIPT = `
 })();
 `;
 
-/** 最近一次工具触碰时间戳(getPage 打点):外部导航判定基准。 */
-let lastToolTouchAt = 0;
-
+/** 最近一次工具触碰时间戳(getPage 打点):外部导航判定基准(原模块级 let,现随 ns)。 */
 export function attachPage(page: Page, config: BrowserConfig): void {
   const timeoutMs = config.timeoutMs ?? 30000;
+  // 页面事件(download/framenavigated/request)在 attach 之后异步触发,
+  // 届时已脱离调用方 ALS 上下文 —— 在 attach 时刻捕获归属 ns 与 profile
+  // 状态对象,事件回调按捕获值写入,保证页面数据(Console/失败请求/网络/
+  // 时间线)的 ns 归属与创建者一致。
+  const ns = nsOf();
+  const profile = ns.currentProfile;
+  const profileState = getProfileState(profile, ns);
   page.setDefaultTimeout(timeoutMs);
   page.addInitScript(DOM_COMPAT_SCRIPT).catch(() => {});
   page.evaluate(DOM_COMPAT_SCRIPT).catch(() => {});
   page.on("download", (download) => {
-    const list = downloadsOf(currentProfile);
+    const list = downloadsOf(profile, ns);
     list.push({ download, suggestedFilename: download.suggestedFilename(), at: Date.now() });
     if (list.length > 20) list.shift();
   });
   // 访问历史:记录主 frame 导航,load 后异步补齐标题。
-  const profile = currentProfile;
   page.on("framenavigated", (frame) => {
     if (frame !== page.mainFrame()) return;
     // 导航后旧 SoM 标徽全部失效;ref 表按 refReanchor 配置二选一:
@@ -202,15 +202,17 @@ export function attachPage(page: Page, config: BrowserConfig): void {
     }
     const url = frame.url();
     if (!url || url === "about:blank") return;
-    recordNav(profile, url);
+    recordNav(ns, profile, url);
     // 外部导航判定(启发式):距上次工具触碰 >10s 的导航记疑似外部
     // (页面自动跳转或人工操作);工具自身引发的导航刚在 getPage 打过点,不误报。
-    if (Date.now() - lastToolTouchAt > 10_000) {
+    if (Date.now() - ns.lastToolTouchAt > 10_000) {
       noteExternalNav(page, url);
     }
   });
   page.on("load", () => {
-    const list = historyOf(profile);
+    // 页面事件无 ALS 上下文:必须显式传捕获的 ns,否则回落 shared 桶,
+    // 会把标题写进别的会话(或 shared)的历史条目上
+    const list = historyOf(profile, ns);
     const entry = list[list.length - 1];
     if (entry === undefined) return;
     page
@@ -258,7 +260,7 @@ export function attachPage(page: Page, config: BrowserConfig): void {
       }
     }
     if (res.status() >= 400) {
-      sessionTracer.recordFailedRequest(profile, {
+      sessionTracer.recordFailedRequest(profileState, {
         url: res.url(),
         method: info.method,
         status: res.status(),
@@ -275,13 +277,13 @@ export function attachPage(page: Page, config: BrowserConfig): void {
       durationMs: Date.now() - info.startedAt,
       postData: info.postData,
       body,
-    });
+    }, ns);
   });
   page.on("requestfailed", (req) => {
     if (req.resourceType() !== "xhr" && req.resourceType() !== "fetch") return;
     const info = pendingReqs.get(req);
     if (info === undefined) return;
-    sessionTracer.recordFailedRequest(profile, {
+    sessionTracer.recordFailedRequest(profileState, {
       url: req.url(),
       method: info.method,
       error: req.failure()?.errorText ?? "failed",
@@ -295,11 +297,11 @@ export function attachPage(page: Page, config: BrowserConfig): void {
       error: req.failure()?.errorText ?? "failed",
       startedAt: info.startedAt,
       durationMs: Date.now() - info.startedAt,
-    });
+    }, ns);
   });
   page.on("console", (msg) => {
     try {
-      sessionTracer.recordConsole(profile, {
+      sessionTracer.recordConsole(profileState, {
         type: msg.type(),
         text: msg.text().slice(0, 500),
         timestamp: Date.now(),
@@ -310,7 +312,7 @@ export function attachPage(page: Page, config: BrowserConfig): void {
   });
   page.on("pageerror", (err) => {
     try {
-      sessionTracer.recordConsole(profile, {
+      sessionTracer.recordConsole(profileState, {
         type: "error",
         text: `Uncaught: ${err.message}`.slice(0, 500),
         timestamp: Date.now(),
@@ -321,9 +323,11 @@ export function attachPage(page: Page, config: BrowserConfig): void {
   });
   // 人工操作录制:exposeBinding 常驻(对后续导航生效),init script 每次导航自动
   // 重装监听;node 侧只在 recording 开启时生效。失败(旧页面已绑定等)静默忽略。
+  // binding 回调在页面事件里触发,已脱离调用方 ALS 上下文 —— 按本页归属 ns
+  // 重入上下文,人工步骤写进创建者的录制 buffer(录制按会话隔离)。
   void page
     .exposeBinding(HUMAN_BINDING, (_source: unknown, payload: unknown) => {
-      handleHumanEvent(payload);
+      runInNs(ns.key, () => handleHumanEvent(payload));
       return null;
     })
     .then(() => page.addInitScript(installHumanRecorder))
@@ -376,10 +380,94 @@ export function viewportOptionOf(
   );
 }
 
+/** 在世浏览器槽位清单(全部 ns;可排除某 ns 的某 profile —— 替换式重启不占新名额)。 */
+function liveBrowserSlots(exclude?: { nsKey: NsKey; profile: string }): { ns: Namespace; profile: string }[] {
+  const slots: { ns: Namespace; profile: string }[] = [];
+  for (const ns of namespacesOf().values()) {
+    for (const [profile, ps] of ns.profiles) {
+      if (ps.browser === null && ps.context === null) continue;
+      if (exclude !== undefined && ns.key === exclude.nsKey && profile === exclude.profile) continue;
+      slots.push({ ns, profile });
+    }
+  }
+  return slots;
+}
+
+/** 占用明细行(结构化错误用):每 ns 一行 — 短 id / 标签数 / idle / 挂起状态。 */
+function occupantLines(now: number): string[] {
+  return [...namespacesOf().values()]
+    .filter((ns) => ns.profiles.size > 0)
+    .map((ns) => {
+      const tabs = [...ns.profiles.values()].reduce((sum, ps) => sum + ps.pages.size, 0);
+      const status = hasPendingHumanWait(ns)
+        ? "人工挂起"
+        : ns.collaboration.toolInFlight > 0
+          ? "工具在途"
+          : "空闲";
+      return `  - 会话 ${shortNs(ns.key)}: ${tabs} 个标签,空闲 ${(nsIdleMs(ns, now) / 1000).toFixed(0)}s,${status}`;
+    });
+}
+
+/**
+ * 并发浏览器容量闸(maxBrowsers,设计文档 6.4):在世浏览器数达到上限时,
+ * 逐个驱逐「无人工挂起 + 无在途调用」中 idle 最久的 ns(整 ns 关浏览器并
+ * 释放 userDataDir 占用);全部不可驱逐 → code=maxBrowsersExceeded 结构化
+ * 错误列出各 ns 占用明细。驱逐后重算在世数直到有名额。
+ */
+async function ensureBrowserCapacity(name: string, nsKey: NsKey, config: BrowserConfig): Promise<void> {
+  const max = Math.max(1, Math.floor(Number(config.maxBrowsers ?? 4)));
+  let live = liveBrowserSlots({ nsKey, profile: name });
+  while (live.length >= max) {
+    const now = Date.now();
+    // 候选 ns:无人工挂起、无在途调用(在途调用正用着浏览器,不能从脚下抽走)
+    const candidates = [...new Set(live.map((s) => s.ns))]
+      .filter((ns) => !hasPendingHumanWait(ns) && ns.collaboration.toolInFlight === 0)
+      .sort((a, b) => nsIdleMs(b, now) - nsIdleMs(a, now)); // 最久 idle 先驱逐
+    if (candidates.length === 0) {
+      const err = new Error(
+        `dsh-browser: 已达并发浏览器上限(maxBrowsers=${max}),其余会话均不可驱逐(有人工挂起或在途调用),` +
+          `无法为会话 ${shortNs(nsKey)} 启动浏览器。占用明细:\n${occupantLines(now).join("\n")}\n` +
+          `出路:调大 maxBrowsers;或让闲置会话 browser_close 释放;或等对方人工挂起完成后再试`,
+      ) as Error & { code: string; maxBrowsers: number; occupants: string[] };
+      err.code = "maxBrowsersExceeded";
+      err.maxBrowsers = max;
+      err.occupants = occupantLines(now);
+      throw err;
+    }
+    await closeNamespace(candidates[0]).catch(() => {});
+    live = liveBrowserSlots({ nsKey, profile: name });
+  }
+}
+
 export async function launchProfile(name: string, config: BrowserConfig): Promise<void> {
   const pw = await loadPlaywright();
   const state = getProfileState(name);
   const resolved = profileConfig(config, name);
+  const nsKey = currentNsKey();
+  // 并发浏览器容量闸先于目录冲突检查:驱逐会顺带释放 userDataDir 占用,
+  // 先腾位再查目录可以让「上限驱逐」路径自然消解目录冲突(更好的出路指引)。
+  await ensureBrowserCapacity(name, nsKey, config);
+  // 同 userDataDir 并发冲突检测(设计文档 6.4):Chromium profile 目录跨进程
+  // 本有 SingletonLock 互踢,进程内第二个会话再启动同一目录同样必败 —— 启动前
+  // 先查占用登记(userDataDirOwners),跨 ns 占用直接抛结构化错误(含三条出路
+  // 指引),把"玄学失败"变成一句话可诊断。同一 ns 重启自己的目录(崩溃自愈/
+  // profile 回切)不受影响。
+  const userDataDirAbs = resolved.userDataDir ? resolve(resolved.userDataDir) : "";
+  if (userDataDirAbs !== "") {
+    const owner = userDataDirOwnersOf().get(userDataDirAbs);
+    if (owner !== undefined && owner !== nsKey) {
+      const err = new Error(
+        `dsh-browser: 持久化目录 ${userDataDirAbs} 正被会话 ${shortNs(owner)} 使用,无法并行启动同一 userDataDir` +
+          `(Chromium 单例锁会互踢)。三条出路:1) 为并发会话配置独立的 profiles.userDataDir(登录态各自隔离);` +
+          `2) 设 scope:"shared" 全局单桶,多会话串行共用同一浏览器;` +
+          `3) 错峰使用 —— 先让对方会话 browser_close 释放目录后再启动`,
+      ) as Error & { code: string; occupiedBy: string; userDataDir: string };
+      err.code = "userDataDirOccupied";
+      err.occupiedBy = owner;
+      err.userDataDir = userDataDirAbs;
+      throw err;
+    }
+  }
   const base: LaunchCandidate = { headless: resolved.headless ?? false };
   // 在候选重试循环之外解析:配置形状非法应直接报配置错误,
   // 不能被 catch 吞进「启动失败」里逐候选重试
@@ -419,6 +507,8 @@ export async function launchProfile(name: string, config: BrowserConfig): Promis
         state.context = context;
         state.persistent = true;
         state.channel = options.channel ?? options.executablePath ?? "bundled";
+        // 启动成功后登记目录占用(跨 ns 冲突检测数据源;closeNamespace 时释放)
+        if (userDataDirAbs !== "") userDataDirOwnersOf().set(userDataDirAbs, nsKey);
         return;
       }
       const browser = await pw.chromium.launch(options);
@@ -443,25 +533,19 @@ export async function launchProfile(name: string, config: BrowserConfig): Promis
 
 /** 当前 profile 状态(未启动时创建空状态)。 */
 export function stateOf(): ProfileState {
-  return getProfileState(currentProfile);
+  return getProfileState(nsOf().currentProfile);
 }
 
 // ---------------------------------------------------------------------------
 // 命名隔离上下文(browser_context):同一浏览器进程内独立 cookies/storage 的
 // "标签组"。页仍注册进 profile 的标签表(既有 tabs/getPage/activePage 全兼容),
 // 此处只额外记录 context → 页 id 的归属,供 list/switch/close。
+// NamedContext 类型已迁至 types.ts;上下文表随 ns(多会话各持一份)。
 // ---------------------------------------------------------------------------
 
-export interface NamedContext {
-  context: BrowserContext;
-  pageIds: Set<number>;
-  createdAt: number;
-}
-
-const namedContexts = new Map<string, NamedContext>();
-
-export function namedContextsOf(): Map<string, NamedContext> {
-  return namedContexts;
+/** 当前命名空间的命名上下文表。 */
+export function namedContextsOf(key?: NsKey): Map<string, NamedContext> {
+  return nsOf(key).namedContexts;
 }
 
 /** 同步摘除已关闭页面(手动关标签/渲染崩溃的僵尸句柄)。
@@ -477,12 +561,31 @@ function pruneClosedPages(state: ProfileState): void {
   }
 }
 
-/** 实时画面流跟随活动页(推模型:session 层在 activeId 变化点主动通知,
- * screencast 模块不反查本 facade,避免循环依赖)。 */
-function syncScreencast(state: ProfileState): void {
-  if (state !== stateOf()) return; // 只跟随当前 profile 的活动页
-  // 免 prune 直读:通知点刚写完 activeId,僵尸页由各自的 close 监听路径收敛
-  void screencastManager.syncTo(state.pages.get(state.activeId ?? -1) ?? null);
+/**
+ * 实时画面焦点(设计文档 6.6):全部命名空间中「最近活跃(lastTouchAt 最新)
+ * 且当前 profile 有存活活动页」的那一页。多会话并发时,面板跟随最近操作的
+ * 会话画面,而不是锚死 shared 桶;无人持有页面时返回 null(画面停喂)。
+ */
+export function panelFocus(): { ns: Namespace; page: Page } | null {
+  let best: { ns: Namespace; page: Page } | null = null;
+  for (const ns of namespacesOf().values()) {
+    const state = ns.profiles.get(ns.currentProfile);
+    const page = state?.pages.get(state.activeId ?? -1);
+    if (state === undefined || page === undefined) continue;
+    const closed = typeof (page as { isClosed?: () => boolean }).isClosed === "function"
+      ? (page as { isClosed: () => boolean }).isClosed()
+      : false;
+    if (closed) continue;
+    if (best === null || ns.lastTouchAt > best.ns.lastTouchAt) best = { ns, page };
+  }
+  return best;
+}
+
+/** 实时画面流跟随焦点页(推模型:session 层在标签变化点主动重新解析焦点,
+ * screencast 模块不反查本 facade,避免循环依赖)。多会话下任一 ns 的标签
+ * 变化都触发焦点重算 —— 画面始终跟随最近活跃会话;manager 对同页同步去重。 */
+function syncScreencast(_state: ProfileState): void {
+  void screencastManager.syncTo(panelFocus()?.page ?? null);
 }
 
 /** 把一个已 attach 的页面注册进 profile 标签表并激活,返回分配的 tab id。
@@ -505,11 +608,11 @@ export function registerTabPage(state: ProfileState, page: Page): number {
   return id;
 }
 
-/** 新建一个页面(当前 profile 会话未启动时先启动)。 */
+/** 新建一个页面(当前命名空间的当前 profile 会话未启动时先启动)。 */
 export async function newPage(config: BrowserConfig): Promise<Page> {
   const state = stateOf();
-  const resolved = profileConfig(config, currentProfile);
-  if (state.browser === null && state.context === null) await launchProfile(currentProfile, config);
+  const resolved = profileConfig(config, nsOf().currentProfile);
+  if (state.browser === null && state.context === null) await launchProfile(nsOf().currentProfile, config);
   const context = state.context;
   const browser = state.browser;
   if (context !== null) {
@@ -528,11 +631,14 @@ export async function newPage(config: BrowserConfig): Promise<Page> {
 
 /** 返回当前活动页面(没有则新建),并保证浏览器已启动。 */
 export async function getPage(config: BrowserConfig): Promise<Page> {
-  // 工具触碰打点(外部导航判定用):任何工具先 getPage,期间发生的导航
-  // 视为工具自身引发,不会误报"外部导航"
-  lastToolTouchAt = Date.now();
+  // 工具触碰打点(外部导航判定 + Reaper idle 计算):任何工具先 getPage,
+  // 期间发生的导航视为工具自身引发,不会误报"外部导航"
+  const ns = nsOf();
+  const now = Date.now();
+  ns.lastToolTouchAt = now;
+  ns.lastTouchAt = now;
   const state = stateOf();
-  if (state.browser === null && state.context === null) await launchProfile(currentProfile, config);
+  if (state.browser === null && state.context === null) await launchProfile(nsOf().currentProfile, config);
   pruneClosedPages(state);
   if (state.pages.size === 0) {
     const page = await newPage(config);
@@ -576,10 +682,10 @@ export async function tabList() {
   return tabs;
 }
 
-export async function closeBrowser(): Promise<void> {
-  await screencastManager.stop().catch(() => {});
-  namedContexts.clear();
-  for (const [name, state] of profileStates) {
+/** 关闭一个命名空间的全部浏览器与状态(不摘除注册表条目,保留 ns 元数据供冷启)。 */
+export async function closeNamespace(ns: Namespace): Promise<void> {
+  ns.namedContexts.clear();
+  for (const state of ns.profiles.values()) {
     const { browser, context } = state;
     state.browser = null;
     state.context = null;
@@ -596,10 +702,26 @@ export async function closeBrowser(): Promise<void> {
     } catch {
       /* already closed */
     }
-    void name;
   }
-  profileStates.clear();
-  downloadsByProfile.clear();
+  ns.profiles.clear();
+  // 释放本 ns 登记的 userDataDir 占用,其他会话即可启动同一持久化目录
+  for (const [dir, owner] of userDataDirOwnersOf()) {
+    if (owner === ns.key) userDataDirOwnersOf().delete(dir);
+  }
+}
+
+/** 关闭当前命名空间(browser_close 语义:只影响调用方会话)。 */
+export async function closeBrowser(): Promise<void> {
+  await screencastManager.stop().catch(() => {});
+  await closeNamespace(nsOf());
+}
+
+/** 关闭全部命名空间的浏览器(插件 dispose / 配置重载的进程级清理)。 */
+export async function closeAllNamespaces(): Promise<void> {
+  await screencastManager.stop().catch(() => {});
+  for (const ns of namespacesOf().values()) {
+    await closeNamespace(ns);
+  }
 }
 
 /** Best-effort current page identity, safe when nothing is open.title 有界防页面忙时挂起。 */
@@ -619,12 +741,13 @@ export async function pageIdentity(page: Page) {
 
 /** 设置最近一次表单填充(供 browser_form_save 无参保存)。 */
 export function setLastFormFields(fields: FormField[]): void {
-  lastFormFields = fields;
+  nsOf().lastFormFields = fields;
 }
 
-/** 切换当前 profile。 */
+/** 切换当前命名空间的当前 profile(多会话时只影响调用方会话)。 */
 export function setCurrentProfile(name: string): void {
-  currentProfile = name;
+  const ns = nsOf();
+  ns.currentProfile = name;
   // profile 切换不经 registerTabPage,单独通知实时画面流跟随新 profile 的活动页
   const state = stateOf();
   void screencastManager.syncTo(state.pages.get(state.activeId ?? -1) ?? null);

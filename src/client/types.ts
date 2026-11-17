@@ -28,6 +28,8 @@ export interface BrowserStatus {
   title?: string;
   channel?: string;
   pause?: { instruction: string; startedAt: number } | null;
+  /** 实时画面焦点(最近活跃 ns):session 为短 id(id8),面板角标数据源。 */
+  focus?: { session?: string; url?: string } | null;
 }
 
 export interface BrowserOp {

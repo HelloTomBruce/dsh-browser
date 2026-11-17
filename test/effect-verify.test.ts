@@ -38,6 +38,7 @@ vi.mock("../src/browser/session.js", async (importOriginal) => {
 
 import { beginChangeWatch, endChangeWatch } from "../src/browser/primitives/dom.js";
 import { clickTool } from "../src/browser/tools/interaction.js";
+import { getProfileState } from "../src/browser/session.js";
 import { sessionTracer } from "../src/browser/session/tracer.js";
 
 describe("begin/endChangeWatch 容错", () => {
@@ -122,27 +123,27 @@ describe("clickTool effect 验证", () => {
 
 describe("tracer 定位失败遥测", () => {
   it("endStep 附带 locationFailure 并出现在 traces", async () => {
-    const profile = "telemetry-test";
-    sessionTracer.startStep(profile, "browser_click", { selector: "#x" }, null);
+    const store = getProfileState("telemetry-test");
+    sessionTracer.startStep(store, "browser_click", { selector: "#x" }, null);
     await sessionTracer.endStep(
-      profile,
+      store,
       false,
       "click 失败",
       null,
       { phase: "zeroMatch", candidates: 3, dialogActive: true, hasShadow: true },
     );
-    const traces = sessionTracer.getTraces(profile);
+    const traces = sessionTracer.getTraces(store);
     const last = traces[traces.length - 1] as any;
     expect(last.locationFailure).toEqual({ phase: "zeroMatch", candidates: 3, dialogActive: true, hasShadow: true });
-    sessionTracer.clear(profile);
+    sessionTracer.clearStore(store);
   });
 
   it("无 locationFailure 时条目保持原状(向后兼容)", async () => {
-    const profile = "telemetry-test-2";
-    sessionTracer.startStep(profile, "browser_find", { query: "x" }, null);
-    await sessionTracer.endStep(profile, true, undefined, null);
-    const traces = sessionTracer.getTraces(profile);
+    const store = getProfileState("telemetry-test-2");
+    sessionTracer.startStep(store, "browser_find", { query: "x" }, null);
+    await sessionTracer.endStep(store, true, undefined, null);
+    const traces = sessionTracer.getTraces(store);
     expect((traces[traces.length - 1] as any).locationFailure).toBeUndefined();
-    sessionTracer.clear(profile);
+    sessionTracer.clearStore(store);
   });
 });

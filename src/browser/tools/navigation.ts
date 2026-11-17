@@ -2,7 +2,7 @@
 import type { BrowserConfig } from "../types.js";
 import {
   getPage, activePage, tabList, closeBrowser, stateOf,
-  currentProfile, setCurrentProfile, profileStates, launchProfile,
+  currentProfileOf, setCurrentProfile, profileStatesOf, launchProfile,
   namedContextsOf, registerTabPage, newPage, pageIdentity,
   attachPage, profileConfig, getProfileState, viewportOptionOf,
 } from "../session.js";
@@ -87,21 +87,21 @@ export async function contextTool(config: BrowserConfig, args: Record<string, an
           createdAt: c.createdAt,
         };
       }),
-      profile: currentProfile,
+      profile: currentProfileOf(),
     };
   }
   if (action === "new") {
     const name = String(args.name ?? "").trim() || `ctx-${contexts.size + 1}`;
     if (contexts.has(name)) throw new Error(`context "${name}" 已存在;如需重建先 browser_context { action: "close", name }`);
-    if (state.browser === null && state.context === null) await launchProfile(currentProfile, config);
+    if (state.browser === null && state.context === null) await launchProfile(currentProfileOf(), config);
     if (state.browser === null) {
       throw new Error(
         "持久模式(userDataDir)的浏览器只有单一 context,不支持多 context;需要多账号隔离请配置 profiles 多套 userDataDir",
       );
     }
-    const context = await state.browser.newContext(viewportOptionOf(profileConfig(config, currentProfile)));
+    const context = await state.browser.newContext(viewportOptionOf(profileConfig(config, currentProfileOf())));
     const page = await context.newPage();
-    attachPage(page, profileConfig(config, currentProfile));
+    attachPage(page, profileConfig(config, currentProfileOf()));
     const id = registerTabPage(state, page);
     const entry = { context, pageIds: new Set<number>([id]), createdAt: Date.now() };
     contexts.set(name, entry);
@@ -135,7 +135,7 @@ export async function contextTool(config: BrowserConfig, args: Record<string, an
     }
     // 组内页全关:在原 context 里新开一页(cookie/storage 仍在)
     const page = await entry.context.newPage();
-    attachPage(page, profileConfig(config, currentProfile));
+    attachPage(page, profileConfig(config, currentProfileOf()));
     const id = registerTabPage(state, page);
     entry.pageIds.add(id);
     page.on("close", () => {
@@ -174,7 +174,7 @@ export async function statusTool() {
   const page = activePage();
   const state = stateOf();
   const profiles = [];
-  for (const [name, s] of profileStates) {
+  for (const [name, s] of profileStatesOf()) {
     profiles.push({
       name,
       open: s.browser !== null || s.context !== null,
@@ -184,11 +184,11 @@ export async function statusTool() {
     });
   }
   if (page === null) {
-    return { open: false, profile: currentProfile, channel: state.channel ?? "", tabs: 0, profiles };
+    return { open: false, profile: currentProfileOf(), channel: state.channel ?? "", tabs: 0, profiles };
   }
   return {
     open: true,
-    profile: currentProfile,
+    profile: currentProfileOf(),
     channel: state.channel ?? "",
     tabs: state.pages.size,
     profiles,
@@ -199,7 +199,7 @@ export async function statusTool() {
 export async function tabsTool(config: BrowserConfig, args: Record<string, any>) {
   const action = args.action ?? "list";
   const state = stateOf();
-  if (state.browser === null && state.context === null && action !== "list") await launchProfile(currentProfile, config);
+  if (state.browser === null && state.context === null && action !== "list") await launchProfile(currentProfileOf(), config);
   if (state.browser === null && state.context === null) return { action, tabs: [], activeId: -1 };
   switch (action) {
     case "list": {
@@ -266,7 +266,7 @@ export async function profileTool(config: BrowserConfig, args: Record<string, an
     };
   };
   if (action === "list") {
-    return { current: currentProfile, profiles: available.map(describe) };
+    return { current: currentProfileOf(), profiles: available.map(describe) };
   }
   if (action === "use") {
     const name = String(args.name ?? "");
@@ -274,7 +274,7 @@ export async function profileTool(config: BrowserConfig, args: Record<string, an
       throw new Error(`unknown profile: ${name} (available: ${["default", ...available].join(", ")})`);
     }
     setCurrentProfile(name);
-    return { current: currentProfile, profiles: available.map(describe) };
+    return { current: currentProfileOf(), profiles: available.map(describe) };
   }
   throw new Error(`unknown profile action: ${action}`);
 }

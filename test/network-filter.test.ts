@@ -2,14 +2,14 @@
 // 与零命中 suggestions 相近 URL 候选(把"子串写错"与"接口没调"区分开)。
 import { describe, it, expect, beforeEach } from "vitest";
 import { networkTool } from "../src/browser/tools.js";
-import { addNetworkEntry, clearNetwork, currentProfile } from "../src/browser/session.js";
+import { addNetworkEntry, clearNetwork, currentProfileOf } from "../src/browser/session.js";
 
 function seed(url: string, method = "POST", status = 200) {
-  addNetworkEntry(currentProfile, { url, method, resourceType: "xhr", status, ok: true, startedAt: Date.now() });
+  addNetworkEntry(currentProfileOf(), { url, method, resourceType: "xhr", status, ok: true, startedAt: Date.now() });
 }
 
 beforeEach(() => {
-  clearNetwork(currentProfile);
+  clearNetwork(currentProfileOf());
 });
 
 describe("urlSubstr 大小写不敏感", () => {

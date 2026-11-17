@@ -33,11 +33,13 @@ export function loadRecordings(): number {
           formatVersion?: number;
           steps?: ReplayStep[];
           savedAt?: number;
+          sessionId?: unknown;
         };
         if (data !== null && typeof data === "object" && Array.isArray(data.steps)) {
           savedRecordings.set(file.slice(0, -".json".length), {
             steps: data.steps,
             savedAt: typeof data.savedAt === "number" ? data.savedAt : Date.now(),
+            ...(typeof data.sessionId === "string" && data.sessionId !== "" ? { sessionId: data.sessionId } : {}),
           });
           loaded++;
         }
@@ -51,13 +53,29 @@ export function loadRecordings(): number {
   return loaded;
 }
 
-/** 写一个录制到磁盘(原子替换);返回文件路径。formatVersion 2 起步骤可带 meta(选择器指纹)与 {{var}} 占位符。 */
-export function saveRecordingFile(name: string, steps: ReplayStep[]): string {
+/**
+ * 写一个录制到磁盘(原子替换);返回文件路径。formatVersion 2 起步骤可带
+ * meta(选择器指纹)与 {{var}} 占位符。sessionId 为保存方会话命名空间 key
+ * (溯源元数据;MCP stdio / 裸调用不传),读取方与回放路由不依赖该字段。
+ */
+export function saveRecordingFile(name: string, steps: ReplayStep[], sessionId?: string): string {
   const dir = recordingsDir();
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `${safeName(name)}.json`);
   const tmp = `${file}.tmp`;
-  writeFileSync(tmp, JSON.stringify({ formatVersion: 2, steps, savedAt: Date.now() }, null, 2));
+  writeFileSync(
+    tmp,
+    JSON.stringify(
+      {
+        formatVersion: 2,
+        steps,
+        savedAt: Date.now(),
+        ...(sessionId !== undefined && sessionId !== "shared" ? { sessionId } : {}),
+      },
+      null,
+      2,
+    ),
+  );
   renameSync(tmp, file);
   return file;
 }
@@ -89,12 +107,18 @@ export function reloadRecordingIfChanged(name: string): boolean {
   }
   if (mem !== undefined && mtime <= mem.savedAt + 2_000) return false;
   try {
-    const data = JSON.parse(readFileSync(file, "utf8")) as { formatVersion?: number; steps?: ReplayStep[]; savedAt?: number };
+    const data = JSON.parse(readFileSync(file, "utf8")) as {
+      formatVersion?: number;
+      steps?: ReplayStep[];
+      savedAt?: number;
+      sessionId?: unknown;
+    };
     if (data !== null && typeof data === "object" && Array.isArray(data.steps)) {
       savedRecordings.set(name, {
         steps: data.steps,
         // 记 mtime 而非文件内 savedAt:手改只更新 mtime,用它能识别后续再次编辑。
         savedAt: mtime,
+        ...(typeof data.sessionId === "string" && data.sessionId !== "" ? { sessionId: data.sessionId } : {}),
       });
       return true;
     }

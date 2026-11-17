@@ -5,7 +5,7 @@ import type { Page } from "playwright-core";
 import type { ToolRunContext } from "../../lib/types.js";
 import type { BrowserConfig } from "../types.js";
 import {
-  getPage, activePage, networkEntries, clearNetwork, currentProfile,
+  getPage, activePage, networkEntries, clearNetwork, currentProfileOf,
   pageIdentity, noteScreenshotDir, cleanupScreenshots,
 } from "../session.js";
 import { workspaceBaseDir } from "../../lib/tools.js";
@@ -425,9 +425,9 @@ function urlSuggestions(entries: { url: string }[], substr: string): string[] {
 export async function networkTool(configOrArgs?: Record<string, any>, maybeArgs?: Record<string, any>) {
   const args = (maybeArgs !== undefined ? maybeArgs : configOrArgs) ?? {};
   const action = args.action ?? "list";
-  const entries = networkEntries(currentProfile);
+  const entries = networkEntries(currentProfileOf());
   if (action === "clear") {
-    clearNetwork(currentProfile);
+    clearNetwork(currentProfileOf());
     return { cleared: true, entries: [] };
   }
   if (action === "wait") {

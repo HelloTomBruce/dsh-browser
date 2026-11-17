@@ -17,7 +17,8 @@ import { sendJson } from "./lib/http.js";
 import { registerTools } from "./browser/register.js";
 import { registerBrowserApi } from "./browser/ui.js";
 import { setDoctorProbe } from "./browser/tools.js";
-import { closeBrowser, sweepScreenshotDir } from "./browser/session.js";
+import { closeAllNamespaces, sweepScreenshotDir } from "./browser/session.js";
+import { startReaper, stopReaper } from "./browser/session/reaper.js";
 import { loadRecordings } from "./browser/recordings.js";
 import type { BrowserConfig } from "./browser/types.js";
 
@@ -180,7 +181,7 @@ export function apply(ctx: ReefContext, rawConfig: Record<string, any>) {
         const head = Array.isArray(path) ? path[0] : path;
         return LAUNCH_CONFIG_KEYS.has(String(head));
       });
-      if (relaunch) void closeBrowser().catch(() => {});
+      if (relaunch) void closeAllNamespaces().catch(() => {});
     });
   }
 
@@ -197,9 +198,15 @@ export function apply(ctx: ReefContext, rawConfig: Record<string, any>) {
   }, 60 * 60 * 1000);
   sweepTimer.unref?.();
 
+  // 5.5) 浏览器资源 Reaper:60s 周期空闲回收(idleTtlMs 到期的会话关浏览器
+  // 保留元数据,下次调用冷启;人工挂起中的会话豁免)。idleTtlMs 是 volatile
+  // 字段,定时器每轮读取最新值;定时器路径显式持 ns key,不走 ALS(6.4)。
+  startReaper(config as BrowserConfig);
+
   // 6) 插件卸载时清理浏览器会话与定时器。
   ctx.effect(() => () => {
     clearInterval(sweepTimer);
-    void closeBrowser().catch(() => {});
+    stopReaper();
+    void closeAllNamespaces().catch(() => {});
   });
 }

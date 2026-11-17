@@ -7,8 +7,9 @@ import {
   setPendingConfirm, getPendingConfirm, clearPendingConfirm,
   setPendingLoginWait, getPendingLoginWait, clearPendingLoginWait,
   setPendingPick, getPendingPick, clearPendingPick,
+  assertHumanWaitSlotAvailable,
   pageRefsOf, setPageRefs, assignRefs,
-  stateOf, registerTabPage, attachPage, profileConfig, currentProfile,
+  stateOf, registerTabPage, attachPage, profileConfig, currentProfileOf,
   isInteractivePanelPresent,
 } from "../session.js";
 import { screencastManager } from "../session/screencast.js";
@@ -108,7 +109,9 @@ export async function runWaitForLoginOnPage(
   const successUrl = typeof args.successUrl === "string" ? args.successUrl : "";
 
   let currentPage = initialPage;
-  const id = `login-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const id = `login-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  // 面板人工等待单槽:其他会话已有挂起的人工等待时结构化报错(设计文档 6.5)
+  assertHumanWaitSlotAvailable("登录等待");
   setPendingLoginWait({ id, instruction, startedAt: Date.now() });
 
   const startedAt = Date.now();
@@ -240,7 +243,7 @@ export async function waitForLoginTool(config: BrowserConfig, args: Record<strin
   const state = stateOf();
   const result = await runWaitForLoginOnPage(page, args, (newPage) => {
     if (![...state.pages.values()].includes(newPage)) {
-      attachPage(newPage, profileConfig(config, currentProfile));
+      attachPage(newPage, profileConfig(config, currentProfileOf()));
       registerTabPage(state, newPage);
     }
   });
@@ -299,6 +302,8 @@ export async function runPauseOnPage(
   const startSig = args.successSelector || args.successUrl ? "" : await pageSignature();
   let completed = false;
   let detail = `等待人工操作超时(${timeoutMs}ms)`;
+  // 面板人工等待单槽:其他会话已有挂起的人工等待时结构化报错(设计文档 6.5)
+  assertHumanWaitSlotAvailable("人工接管等待");
   setPauseInstruction(instruction);
   try {
     const deadline = startedAt + timeoutMs;
@@ -364,7 +369,7 @@ export async function confirmTool(config: BrowserConfig, args: Record<string, an
     Math.max(Number(args.timeoutMs ?? config.confirmTimeoutMs ?? 60_000) || 60_000, 1_000),
     600_000,
   );
-  const id = `cfm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const id = `cfm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
   const entry: import("../session.js").PendingConfirm = {
     id,
     reason,
@@ -372,6 +377,8 @@ export async function confirmTool(config: BrowserConfig, args: Record<string, an
     args: args.args && typeof args.args === "object" ? args.args : undefined,
     startedAt: Date.now(),
   };
+  // 面板人工等待单槽:其他会话已有挂起的人工等待时结构化报错(设计文档 6.5)
+  assertHumanWaitSlotAvailable("审批");
   setPendingConfirm(entry);
   const startedAt = Date.now();
   let decision: "allowed" | "denied" | "timeout" = "timeout";
@@ -476,7 +483,7 @@ export async function pickToolOnPage(
     };
   }
   const timeoutMs = Math.min(Math.max(Number(args.timeoutMs ?? 300_000) || 300_000, 1_000), 600_000);
-  const id = `pick-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const id = `pick-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
   const meta = screencastManager.getLastFrame()?.metadata ?? undefined;
   // CSS 坐标基准必须是真实视口(Playwright ground truth)。CDP metadata 的
   // deviceWidth/deviceHeight 是「捕获/缩放尺寸」——Chrome 对推流帧降采样时
@@ -502,6 +509,8 @@ export async function pickToolOnPage(
   const psf = Number(meta?.pageScaleFactor) > 0 ? Number(meta?.pageScaleFactor) : 1;
   const deviceWidth = viewport?.width ?? (Number(meta?.deviceWidth) || 0);
   const deviceHeight = viewport?.height ?? (Number(meta?.deviceHeight) || 0);
+  // 面板人工等待单槽:其他会话已有挂起的人工等待时结构化报错(设计文档 6.5)
+  assertHumanWaitSlotAvailable("点选教学");
   setPendingPick({
     id,
     instruction,

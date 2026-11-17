@@ -5,7 +5,8 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ReefContext, WebRoute } from "../lib/types.js";
-import { activePage, historyOf, currentProfile, testLogOf, currentPause, getPendingConfirm, resolveConfirm, getPendingLoginWait, resolveLoginWait, getPendingPick, resolvePick, activeToolCalls } from "./session.js";
+import { historyOf, currentProfileOf, testLogOf, currentPause, panelPendingConfirm, resolveConfirm, panelPendingLoginWait, resolveLoginWait, panelPendingPick, resolvePick, activeToolCalls, panelFocus, namespacesOf, stateOf } from "./session.js";
+import { shortNs } from "./session/namespace.js";
 import { screencastManager } from "./session/screencast.js";
 import { sessionTracer } from "./session/tracer.js";
 import { statusTool, runPanelRerun, getRerunHandler, rerunBusy } from "./tools.js";
@@ -38,15 +39,32 @@ export function registerBrowserApi(ctx: ReefContext, base: string) {
         const path = urlPath(req);
         if (path === `${base}/status`) {
           const state = await statusTool();
-          // 附带人工接管等待状态(等待期间面板展示提示语)。
-          sendJson(res, 200, { ...state, pause: currentPause() });
+          // 附带人工接管等待状态(等待期间面板展示提示语)与实时画面焦点
+          // (跟随最近活跃 ns;面板角标 session:<id8> 的数据源)。
+          const focus = panelFocus();
+          let focusUrl = "";
+          if (focus !== null) {
+            try {
+              focusUrl = focus.page.url();
+            } catch {
+              /* ignore */
+            }
+          }
+          sendJson(res, 200, {
+            ...state,
+            pause: currentPause(),
+            focus:
+              focus !== null
+                ? { session: shortNs(focus.ns.key), url: focusUrl }
+                : null,
+          });
           return;
         }
         if (path === `${base}/history`) {
           // 访问历史:按时间倒序,最新在前。
           sendJson(res, 200, {
-            profile: currentProfile,
-            history: [...historyOf(currentProfile)].reverse(),
+            profile: currentProfileOf(),
+            history: [...historyOf(currentProfileOf())].reverse(),
           });
           return;
         }
@@ -55,16 +73,26 @@ export function registerBrowserApi(ctx: ReefContext, base: string) {
           // 展示层截断大字段(script/steps 等超 300 字符截断);
           // 完整 args 保存在录制数据源里,回放不受影响。
           sendJson(res, 200, {
-            profile: currentProfile,
+            profile: currentProfileOf(),
             calls: testLogOf().slice(0, 50).map((c) => ({ ...c, args: truncateForDisplay(c.args) })),
           });
           return;
         }
         if (path === `${base}/timeline`) {
-          // F4 全景时光机: 单步时间轴、Console 日志与网络失败链路
+          // F4 全景时光机: 单步时间轴、Console 日志与网络失败链路。
+          // 时间线随 ProfileState 归命名空间(P1 迁移):traces 为面板上下文
+          // (shared 桶)的兼容视图,groups 按 ns 全量分组输出。
+          const groups = [...namespacesOf().values()].flatMap((ns) =>
+            [...ns.profiles.entries()].map(([profile, ps]) => ({
+              session: shortNs(ns.key),
+              profile,
+              traces: sessionTracer.getTraces(ps),
+            })),
+          );
           sendJson(res, 200, {
-            profile: currentProfile,
-            traces: sessionTracer.getTraces(currentProfile),
+            profile: currentProfileOf(),
+            traces: sessionTracer.getTraces(stateOf()),
+            groups,
           });
           return;
         }
@@ -173,8 +201,8 @@ export function registerBrowserApi(ctx: ReefContext, base: string) {
             sendJson(res, 200, { resolved: resolveConfirm(id, decision), id, decision });
             return;
           }
-          // 当前待审批请求(等待期间面板展示允许/拒绝按钮)。
-          sendJson(res, 200, { confirm: getPendingConfirm() });
+          // 当前待审批请求(等待期间面板展示允许/拒绝按钮;跨 ns 路由到最近发起的会话)。
+          sendJson(res, 200, { confirm: panelPendingConfirm() });
           return;
         }
         if (path === `${base}/login`) {
@@ -190,8 +218,8 @@ export function registerBrowserApi(ctx: ReefContext, base: string) {
             sendJson(res, resolved ? 200 : 409, { resolved, id });
             return;
           }
-          // 当前登录等待请求(等待期间面板常驻登录卡展示提示与确认按钮)。
-          sendJson(res, 200, { loginWait: getPendingLoginWait() });
+          // 当前登录等待请求(等待期间面板常驻登录卡展示提示与确认按钮;跨 ns 路由)。
+          sendJson(res, 200, { loginWait: panelPendingLoginWait() });
           return;
         }
         if (path === `${base}/pick`) {
@@ -215,12 +243,13 @@ export function registerBrowserApi(ctx: ReefContext, base: string) {
             sendJson(res, accepted ? 200 : 409, { accepted, id });
             return;
           }
-          // 当前待点选请求(等待期间面板大图显示十字光标)。
-          sendJson(res, 200, { pick: getPendingPick() });
+          // 当前待点选请求(等待期间面板大图显示十字光标;跨 ns 路由)。
+          sendJson(res, 200, { pick: panelPendingPick() });
           return;
         }
         if (path === `${base}/stream`) {
-          const page = activePage();
+          // 实时画面跟随最近活跃 ns 的焦点页(panelFocus;多会话不锚死 shared)
+          const page = panelFocus()?.page ?? null;
           if (page === null || page.isClosed()) {
             sendText(res, 404, "browser not open");
             return;
@@ -278,7 +307,7 @@ export function registerBrowserApi(ctx: ReefContext, base: string) {
           return;
         }
         if (path === `${base}/screenshot`) {
-          const page = activePage();
+          const page = panelFocus()?.page ?? null;
           if (page === null || page.isClosed()) {
             sendText(res, 404, "browser not open");
             return;

@@ -4,7 +4,10 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { mkdtempSync, rmSync, chmodSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, hostname } from "node:os";
 import { join } from "node:path";
+import { afterEach } from "vitest";
 import { doctorTool, checkExecutable, checkWritableDir, checkSingletonLock, setDoctorProbe } from "../src/browser/tools.js";
+import { getProfileState, setPendingLoginWait } from "../src/browser/session.js";
+import { SHARED_NS, nsOf, nsRegistryOf, runInNs } from "../src/browser/session/namespace.js";
 import type { BrowserConfig } from "../src/browser/types.js";
 
 const CONFIG: BrowserConfig = { channel: "auto", headless: true, timeoutMs: 5000 };
@@ -148,5 +151,71 @@ describe("doctorTool", () => {
     expect(panel.ok).toBe(false);
     expect(panel.advice).toBe("检查端口");
     setDoctorProbe(null); // 还原,避免影响其他测试
+  });
+});
+
+describe("doctorTool namespaces 区块(P2 可观测,设计文档 6.7)", () => {
+  // 测试隔离:摘除非 shared 的测试命名空间,清掉挂起
+  afterEach(() => {
+    for (const key of [...nsRegistryOf().keys()]) {
+      if (key !== SHARED_NS) nsRegistryOf().delete(key);
+    }
+    const shared = nsOf(SHARED_NS);
+    shared.collaboration.pendingLoginWait = null;
+    shared.collaboration.pendingConfirm = null;
+    shared.collaboration.pendingPick = null;
+    shared.collaboration.pauseState = null;
+  });
+
+  it("每 ns 输出短 id / currentProfile / 标签数 / idle / channel / 挂起", async () => {
+    runInNs("doctor-aaaa1111", () => {
+      const st = getProfileState("default");
+      st.browser = { close: async () => {} } as any;
+      st.channel = "chrome";
+      st.pages.set(0, { url: () => "https://a.example/", isClosed: () => false } as any);
+      st.activeId = 0;
+      setPendingLoginWait({ id: "lw-doc", instruction: "x", startedAt: Date.now() });
+    });
+    nsOf("doctor-aaaa1111").lastTouchAt = Date.now() - 120_000;
+    // 注:挂起开始时间参与 idle 口径(max(lastTouchAt, 挂起开始)),
+    // 刚发起的挂起会把 idle 拉回 ~0 —— 下方断言 idleMs 远小于 lastTouch 差值。
+    runInNs("doctor-bbbb2222", () => {
+      getProfileState("default"); // 空壳 ns(无浏览器)
+    });
+
+    const r = await doctorTool({ ...CONFIG, workspaceDir: tmp }, {});
+    const list = (r as any).namespaces as Array<Record<string, unknown>>;
+    const a = list.find((n) => n.short === "doctor-a");
+    const b = list.find((n) => n.short === "doctor-b");
+    expect(a).toBeDefined();
+    expect(b).toBeDefined();
+    if (a === undefined || b === undefined) throw new Error("namespaces 缺少测试会话条目");
+    expect(a.currentProfile).toBe("default");
+    expect(a.tabs).toBe(1);
+    expect(a.channel).toBe("chrome");
+    expect(a.pending).toBe("登录等待");
+    expect(Number(a.idleMs)).toBeLessThan(120_000); // 挂起参与 idle 口径:刚发起即归零
+    expect(b.tabs).toBe(0);
+    expect(b.channel).toBe("");
+    expect(b.pending).toBe("");
+
+    // checks 带 namespacess 汇总行,detail 含双方短 id 与挂起标注
+    const check = (r.checks as any[]).find((c) => c.name === "namespaces");
+    expect(check.ok).toBe(true);
+    expect(check.detail).toContain("doctor-a");
+    expect(check.detail).toContain("doctor-b");
+    expect(check.detail).toContain("登录等待挂起");
+    // 空壳 ns 无 channel,活跃 ns 标注 channel —— doctor 能回答「几个会话占着浏览器」
+  });
+
+  it("无会话占用时仅列出 shared 空壳,checks 恒 ok", async () => {
+    // doctorTool 的 session 检查会物化 shared 桶的 profile 状态:即使无人用浏览器,
+    // namespaces 也如实列出空壳(0 标签 / 无 channel / 无挂起),恒 informational。
+    const r = await doctorTool({ ...CONFIG, workspaceDir: tmp }, {});
+    const list = (r as any).namespaces as Array<Record<string, unknown>>;
+    expect(list.every((n) => n.tabs === 0 && n.pending === "")).toBe(true);
+    const check = (r.checks as any[]).find((c) => c.name === "namespaces");
+    expect(check.ok).toBe(true);
+    expect(check.detail).toContain("shared");
   });
 });

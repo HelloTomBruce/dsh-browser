@@ -19,6 +19,7 @@ import {
 } from "../reports.js";
 import { parseCsv } from "../extract.js";
 import { workspaceBaseDir } from "../../lib/tools.js";
+import { currentNsKey, SHARED_NS } from "../session/namespace.js";
 import { injectWalker } from "../walker.js";
 import { workspaceFilePath, unwrapDoubleEncodedScript } from "./common.js";
 import { compileToPlaywrightSpec } from "../codegen/playwright.js";
@@ -156,8 +157,10 @@ export async function recordTool(args: Record<string, any>, config?: BrowserConf
         varsApplied++;
       }
     }
-    savedRecordings.set(name, { steps, savedAt: Date.now() });
-    const file = saveRecordingFile(name, steps);
+    // 录制文件加会话溯源元数据(scope=session 下为调用方 ns key;shared 省略)
+    const sessionId = currentNsKey() !== SHARED_NS ? currentNsKey() : undefined;
+    savedRecordings.set(name, { steps, savedAt: Date.now(), ...(sessionId !== undefined ? { sessionId } : {}) });
+    const file = saveRecordingFile(name, steps, sessionId);
     // 外部依赖检查:upload 步骤引用的本地文件不存在时预警(回放将失败)。
     const warnings: string[] = [];
     steps.forEach((s, i) => {

@@ -1,8 +1,10 @@
 // dsh-browser · 会话全景时光机与链路追踪 (Session Time-Machine Tracer)
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+//
+// P1 可观测迁移:四张 by-profile 映射(consoleLogs / failedRequests / traces /
+// activeStep)从模块级 Map 迁入 ProfileState 物理字段(TracerStore 结构),
+// 时间线数据随会话命名空间隔离 —— 多会话各自的时间线互不可见,/timeline
+// 端点按 ns 分组输出。Tracer 本体只保留全局单调 stepCounter。
 import type { Page } from "playwright-core";
-import { currentProfile } from "../session.js";
 
 export interface ConsoleLogEntry {
   type: string;
@@ -42,52 +44,48 @@ export interface StepTraceEntry {
   };
 }
 
+/** 进行中步骤的快照(endStep 归档前挂在 TracerStore.activeStep 上)。 */
+export interface TracerActiveStep {
+  stepId: string;
+  stepIndex: number;
+  tool: string;
+  args?: Record<string, any>;
+  startedAt: number;
+  url: string;
+}
+
+/**
+ * 时间线存储(结构化接口):ProfileState 实现本结构 —— tracer 不反向依赖
+ * types.ts,避免类型环;存储随 ProfileState 归命名空间,浏览器关闭时随
+ * profiles 一起清空(与网络/历史/下载同生命周期)。
+ */
+export interface TracerStore {
+  consoleLogs: ConsoleLogEntry[];
+  failedRequests: FailedRequestEntry[];
+  traces: StepTraceEntry[];
+  activeStep: TracerActiveStep | null;
+}
+
 class SessionTracer {
-  private consoleLogsByProfile = new Map<string, ConsoleLogEntry[]>();
-  private failedRequestsByProfile = new Map<string, FailedRequestEntry[]>();
-  private tracesByProfile = new Map<string, StepTraceEntry[]>();
-  private activeStepByProfile = new Map<
-    string,
-    {
-      stepId: string;
-      stepIndex: number;
-      tool: string;
-      args?: Record<string, any>;
-      startedAt: number;
-      url: string;
-    }
-  >();
   private stepCounter = 0;
 
   /** 记录 Console 输出 */
-  recordConsole(profile: string, entry: ConsoleLogEntry): void {
-    const active = this.activeStepByProfile.get(profile);
-    const item = { ...entry, stepId: entry.stepId ?? active?.stepId };
-    let list = this.consoleLogsByProfile.get(profile);
-    if (!list) {
-      list = [];
-      this.consoleLogsByProfile.set(profile, list);
-    }
-    list.push(item);
-    if (list.length > 200) list.shift();
+  recordConsole(store: TracerStore, entry: ConsoleLogEntry): void {
+    const item = { ...entry, stepId: entry.stepId ?? store.activeStep?.stepId };
+    store.consoleLogs.push(item);
+    if (store.consoleLogs.length > 200) store.consoleLogs.shift();
   }
 
   /** 记录失败网络请求 (4xx/5xx 或网络断裂) */
-  recordFailedRequest(profile: string, entry: FailedRequestEntry): void {
-    const active = this.activeStepByProfile.get(profile);
-    const item = { ...entry, stepId: entry.stepId ?? active?.stepId };
-    let list = this.failedRequestsByProfile.get(profile);
-    if (!list) {
-      list = [];
-      this.failedRequestsByProfile.set(profile, list);
-    }
-    list.push(item);
-    if (list.length > 100) list.shift();
+  recordFailedRequest(store: TracerStore, entry: FailedRequestEntry): void {
+    const item = { ...entry, stepId: entry.stepId ?? store.activeStep?.stepId };
+    store.failedRequests.push(item);
+    if (store.failedRequests.length > 100) store.failedRequests.shift();
   }
 
   /** 步骤开始 */
   startStep(
-    profile: string,
+    store: TracerStore,
     tool: string,
     args?: Record<string, any>,
     page?: Page | null,
@@ -100,40 +98,38 @@ class SessionTracer {
       /* ignore */
     }
 
-    this.activeStepByProfile.set(profile, {
+    store.activeStep = {
       stepId,
       stepIndex: this.stepCounter,
       tool,
       args,
       startedAt: Date.now(),
       url,
-    });
+    };
     return stepId;
   }
 
   /** 步骤结束并归档 */
   async endStep(
-    profile: string,
+    store: TracerStore,
     success: boolean,
     error?: string,
     page?: Page | null,
     locationFailure?: StepTraceEntry["locationFailure"],
   ): Promise<StepTraceEntry | null> {
-    const active = this.activeStepByProfile.get(profile);
+    const active = store.activeStep;
     if (!active) return null;
-    this.activeStepByProfile.delete(profile);
+    store.activeStep = null;
 
     const now = Date.now();
     const durationMs = now - active.startedAt;
 
     // 筛选该步骤期间产生的 Console 日志与网络失败
-    const allLogs = this.consoleLogsByProfile.get(profile) ?? [];
-    const stepLogs = allLogs.filter((l) =>
+    const stepLogs = store.consoleLogs.filter((l) =>
       l.stepId ? l.stepId === active.stepId : l.timestamp >= active.startedAt && l.timestamp <= now,
     );
 
-    const allFailed = this.failedRequestsByProfile.get(profile) ?? [];
-    const stepFailed = allFailed.filter((f) =>
+    const stepFailed = store.failedRequests.filter((f) =>
       f.stepId ? f.stepId === active.stepId : f.timestamp >= active.startedAt && f.timestamp <= now,
     );
 
@@ -172,33 +168,22 @@ class SessionTracer {
       ...(locationFailure !== undefined ? { locationFailure } : {}),
     };
 
-    let traces = this.tracesByProfile.get(profile);
-    if (!traces) {
-      traces = [];
-      this.tracesByProfile.set(profile, traces);
-    }
-    traces.push(trace);
-    if (traces.length > 50) traces.shift();
+    store.traces.push(trace);
+    if (store.traces.length > 50) store.traces.shift();
 
     return trace;
   }
 
-  getTraces(profile: string): StepTraceEntry[] {
-    return this.tracesByProfile.get(profile) ?? [];
+  getTraces(store: TracerStore): StepTraceEntry[] {
+    return store.traces;
   }
 
-  clear(profile?: string): void {
-    if (profile) {
-      this.consoleLogsByProfile.delete(profile);
-      this.failedRequestsByProfile.delete(profile);
-      this.tracesByProfile.delete(profile);
-      this.activeStepByProfile.delete(profile);
-    } else {
-      this.consoleLogsByProfile.clear();
-      this.failedRequestsByProfile.clear();
-      this.tracesByProfile.clear();
-      this.activeStepByProfile.clear();
-    }
+  /** 清空一个存储(单 profile / 测试隔离用)。 */
+  clearStore(store: TracerStore): void {
+    store.consoleLogs.length = 0;
+    store.failedRequests.length = 0;
+    store.traces.length = 0;
+    store.activeStep = null;
   }
 }
 

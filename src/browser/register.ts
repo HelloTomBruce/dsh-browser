@@ -2,7 +2,8 @@
 import type { ReefContext, PlainToolDefinition, ToolRunContext } from "../lib/types.js";
 import type { BrowserConfig } from "./types.js";
 import { setToolsLogger } from "../lib/tools.js";
-import { recordCall, isRecording, activePage, noteAgentAction, pageRef, noteToolStart, noteToolEnd, currentProfile } from "./session.js";
+import { recordCall, isRecording, activePage, noteAgentAction, pageRef, noteToolStart, noteToolEnd, stateOf } from "./session.js";
+import { runInNs, resolveNsKey } from "./session/namespace.js";
 import { sessionTracer } from "./session/tracer.js";
 import {
   openTool, snapshotTool, clickTool, typeTool, pressTool, selectTool, evalTool,
@@ -70,11 +71,16 @@ export function registerTools(ctx: ReefContext, config: BrowserConfig) {
     "browser_doctor", "browser_close",
   ]);
 
-  /** 打点包装:每次工具调用记录操作轨迹(测试报告 / 录制数据源)。 */
+  /** 打点包装:每次工具调用记录操作轨迹(测试报告 / 录制数据源)。
+   * 会话命名空间(多会话隔离):此处是所有 live 工具调用的唯一必经点 ——
+   * 按 exec.agent.id(DSH 会话)解析 ns key 并以 AsyncLocalStorage 传播,
+   * session.ts 门面经 nsOf() 读取;scope=shared 或无 agent 上下文落全局单桶
+   * (0.11 兼容行为)。MCP 入口共用本包装层,自动获得同一语义。 */
   function register(def: PlainToolDefinition) {
     if (config.toolset === "core" && !CORE_TOOLS.has(def.name)) return;
     const original = def.execute;
-    def.execute = async (args: any, exec: ToolRunContext) => {
+    def.execute = async (args: any, exec: ToolRunContext) =>
+      runInNs(resolveNsKey(exec, config), async () => {
       const t0 = Date.now();
       noteToolStart();
       const domTool = AGENT_DOM_TOOLS.has(def.name);
@@ -82,7 +88,7 @@ export function registerTools(ctx: ReefContext, config: BrowserConfig) {
       if (config.confirmMode === "auto" || (config.confirmPolicies && config.confirmPolicies.length > 0)) {
         await confirmGate(config, def.name, args);
       }
-      sessionTracer.startStep(currentProfile, def.name, args, activePage());
+      sessionTracer.startStep(stateOf(), def.name, args, activePage());
       if (PREVIEW_TOOLS.has(def.name)) {
         const page = activePage();
         const selector =
@@ -100,7 +106,7 @@ export function registerTools(ctx: ReefContext, config: BrowserConfig) {
       }
       try {
         const result = await original(args, exec);
-        void sessionTracer.endStep(currentProfile, true, undefined, activePage());
+        void sessionTracer.endStep(stateOf(), true, undefined, activePage());
         const call = recordCall({ tool: def.name, args, ok: true, ms: Date.now() - t0, ts: Date.now() });
         if (isRecording() && SELECTOR_STEP_TOOLS.has(def.name) && typeof args?.selector === "string") {
           const page = activePage();
@@ -112,7 +118,7 @@ export function registerTools(ctx: ReefContext, config: BrowserConfig) {
         return result;
       } catch (error) {
         void sessionTracer.endStep(
-          currentProfile,
+          stateOf(),
           false,
           error instanceof Error ? error.message : String(error),
           activePage(),
@@ -131,7 +137,7 @@ export function registerTools(ctx: ReefContext, config: BrowserConfig) {
         if (domTool) noteAgentAction();
         noteToolEnd();
       }
-    };
+      });
     tools!.register(def);
   }
 

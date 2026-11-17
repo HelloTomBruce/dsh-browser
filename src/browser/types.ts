@@ -1,5 +1,11 @@
 // dsh-browser · 浏览器 — 类型定义
 import type { Browser, BrowserContext, Frame, Locator, Page } from "playwright-core";
+import type {
+  ConsoleLogEntry as TracerConsoleLogEntry,
+  FailedRequestEntry as TracerFailedRequestEntry,
+  StepTraceEntry as TracerStepTraceEntry,
+  TracerActiveStep,
+} from "./session/tracer.js";
 
 export interface BrowserConfig {
   enabled?: boolean;
@@ -91,6 +97,33 @@ export interface BrowserConfig {
    * 录制/回放/报告/抽取/profile 等不注册,降 systemPrompt 常驻 token)。
    */
   toolset?: "core" | "all";
+  /**
+   * 多会话隔离(设计文档 docs/design/multi-session-isolation.md):
+   * session(按调用方 DSH SessionId 分桶,会话间标签表/浏览器实例互不可见)|
+   * shared(全局单桶,0.11 兼容行为;MCP stdio 无 agent 上下文时自动落此桶)。
+   */
+  scope?: "session" | "shared";
+  /** 并发浏览器实例上限(超限时驱逐最久空闲且无人工挂起的会话浏览器;错误文案列出占用)。 */
+  maxBrowsers?: number;
+  /** 会话浏览器空闲回收毫秒(0 = 不回收;有人机协作挂起的会话永不回收)。 */
+  idleTtlMs?: number;
+}
+
+/** 一次网络请求/响应的记录(browser_network 断言用)。 */
+export interface NetworkEntry {
+  url: string;
+  method: string;
+  resourceType: string;
+  status?: number;
+  ok?: boolean;
+  failed?: boolean;
+  error?: string;
+  startedAt: number;
+  durationMs?: number;
+  /** 请求体(截断,默认记录)。 */
+  postData?: string | null;
+  /** 响应体(截断,默认记录;SSE 与大响应跳过)。 */
+  body?: string | null;
 }
 
 /** 一个命名 profile 的会话状态。 */
@@ -104,6 +137,27 @@ export interface ProfileState {
   channel?: string;
   /** 标签元数据(id → createdAt);随 pages 同步增删,僵尸标签治理用。 */
   tabMeta?: Map<number, { createdAt: number }>;
+  /** 下载记录(原 session.ts 模块级 downloadsByProfile;随 profile 会话物理归属)。 */
+  downloads: DownloadEntry[];
+  /** 访问历史(原 historyByProfile)。 */
+  history: NavEntry[];
+  /** 网络请求记录(原 networkByProfile)。 */
+  network: NetworkEntry[];
+  /** Console 日志(原 sessionTracer.consoleLogsByProfile;时间线随会话隔离)。 */
+  consoleLogs: TracerConsoleLogEntry[];
+  /** 失败网络请求(原 sessionTracer.failedRequestsByProfile)。 */
+  failedRequests: TracerFailedRequestEntry[];
+  /** 步骤时间线(原 sessionTracer.tracesByProfile;上限 50 条)。 */
+  traces: TracerStepTraceEntry[];
+  /** 进行中步骤快照(原 sessionTracer.activeStepByProfile)。 */
+  activeStep: TracerActiveStep | null;
+}
+
+/** 命名隔离上下文(browser_context):同一浏览器内 cookies/storage 隔离的标签组。 */
+export interface NamedContext {
+  context: BrowserContext;
+  pageIds: Set<number>;
+  createdAt: number;
 }
 
 /** 一次页面下载的记录。 */

@@ -99,3 +99,27 @@ describe("recordings 持久化", () => {
     expect(deleteRecording("del-me")).toBe(false); // 已不存在
   });
 });
+
+describe("录制会话元数据(P2 可观测,设计文档 6.7)", () => {
+  it("saveRecordingFile 写入 sessionId,load 读回;shared / 未传省略", () => {
+    const steps = [{ tool: "browser_open", args: { url: "https://example.com" } }];
+    // scope=session:写入调用方 ns key
+    const file = saveRecordingFile("meta-with-session", steps, "session-16a73c76-9a47");
+    expect(JSON.parse(readFileSync(file, "utf8")).sessionId).toBe("session-16a73c76-9a47");
+    savedRecordings.clear();
+    loadRecordings();
+    expect(savedRecordings.get("meta-with-session")?.sessionId).toBe("session-16a73c76-9a47");
+
+    // shared 桶省略(MCP stdio / 裸调用,无溯源价值)
+    const file2 = saveRecordingFile("meta-shared", steps, "shared");
+    expect(JSON.parse(readFileSync(file2, "utf8")).sessionId).toBeUndefined();
+    // 未传同样省略
+    const file3 = saveRecordingFile("meta-none", steps);
+    expect(JSON.parse(readFileSync(file3, "utf8")).sessionId).toBeUndefined();
+
+    deleteRecordingFile("meta-with-session");
+    deleteRecordingFile("meta-shared");
+    deleteRecordingFile("meta-none");
+    savedRecordings.delete("meta-with-session");
+  });
+});

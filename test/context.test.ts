@@ -1,9 +1,9 @@
-// browser_context 单元测试:用 fake browser/context/page 注入 profileStates,
+// browser_context 单元测试:用 fake browser/context/page 注入 profileStatesOf(),
 // 覆盖 list / new(自动命名 + 重名报错)/ switch(激活 + 组内页全关后新开)/
 // close(移除页 + 激活回退)/ 持久模式拒绝。
 import { describe, it, expect, beforeEach } from "vitest";
 import { contextTool } from "../src/browser/tools.js";
-import { profileStates, namedContextsOf, currentProfile, getProfileState } from "../src/browser/session.js";
+import { profileStatesOf, namedContextsOf, currentProfileOf, getProfileState } from "../src/browser/session.js";
 import type { BrowserConfig } from "../src/browser/types.js";
 import type { Page, Browser, BrowserContext } from "playwright-core";
 
@@ -31,7 +31,7 @@ function makeFakePage(url = "about:blank"): Page {
 }
 
 function installFakeBrowser(persistent = false) {
-  const state = getProfileState(currentProfile);
+  const state = getProfileState(currentProfileOf());
   const contexts: BrowserContext[] = [];
   const browser: Browser = {
     newContext: async () => {
@@ -60,21 +60,21 @@ function installFakeBrowser(persistent = false) {
 
 beforeEach(() => {
   // 清空当前 profile 状态与命名上下文
-  const state = getProfileState(currentProfile);
+  const state = getProfileState(currentProfileOf());
   state.pages = new Map();
   state.activeId = null;
   state.counter = 0;
   state.browser = null;
   state.context = null;
   namedContextsOf().clear();
-  void profileStates;
+  void profileStatesOf();
 });
 
 describe("contextTool", () => {
   it("list 空时返回空数组", async () => {
     const r = (await contextTool(CONFIG, { action: "list" })) as any;
     expect(r.contexts).toEqual([]);
-    expect(r.profile).toBe(currentProfile);
+    expect(r.profile).toBe(currentProfileOf());
   });
 
   it("new 创建独立 context + 页注册进标签表并激活;自动命名递增", async () => {
@@ -84,7 +84,7 @@ describe("contextTool", () => {
     expect(a.created).toBe("ctx-1");
     expect(b.created).toBe("biz");
     expect(fake.contexts.length).toBe(2); // 两个独立 BrowserContext(cookies 隔离)
-    const state = getProfileState(currentProfile);
+    const state = getProfileState(currentProfileOf());
     expect(state.pages.size).toBe(2);
     expect(state.activeId).not.toBeNull();
   });
@@ -99,7 +99,7 @@ describe("contextTool", () => {
     installFakeBrowser();
     await contextTool(CONFIG, { action: "new", name: "a" });
     await contextTool(CONFIG, { action: "new", name: "b" });
-    const state = getProfileState(currentProfile);
+    const state = getProfileState(currentProfileOf());
     // 切回 a
     const r = (await contextTool(CONFIG, { action: "switch", name: "a" })) as any;
     expect(r.switched).toBe("a");
@@ -120,7 +120,7 @@ describe("contextTool", () => {
     installFakeBrowser();
     await contextTool(CONFIG, { action: "new", name: "a" });
     await contextTool(CONFIG, { action: "new", name: "b" });
-    const state = getProfileState(currentProfile);
+    const state = getProfileState(currentProfileOf());
     const ids = Array.from(state.pages.keys());
     // 激活在 b(最后创建),关 b
     const r = (await contextTool(CONFIG, { action: "close", name: "b" })) as any;

@@ -91,6 +91,25 @@ export function FloatingPanel({
         },
         "浏览器实时画面",
       ),
+      // 会话角标:画面跟随最近活跃 ns(多会话时辨识「在看谁」)
+      status?.focus?.session
+        ? createElement(
+            "span",
+            {
+              style: {
+                flex: "none",
+                color: p.secondary,
+                fontSize: "10px",
+                lineHeight: "1.6",
+                border: `1px solid ${p.border}`,
+                borderRadius: "999px",
+                padding: "0 6px",
+                whiteSpace: "nowrap",
+              },
+            },
+            `session:${status.focus.session}`,
+          )
+        : null,
       createElement(
         "span",
         {
