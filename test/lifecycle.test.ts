@@ -9,6 +9,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   closeBrowser,
+  closeNamespace,
   getProfileState,
   launchProfile,
   clearPendingConfirm,
@@ -267,6 +268,27 @@ describe("Reaper 空闲回收(reapOnce,显式 now)", () => {
     // 在途结束后,同样的 idle 即可回收
     const after = await reapOnce({ idleTtlMs: 30 * 60_000 } as BrowserConfig, now);
     expect(after.reaped.map((r) => r.key)).toEqual([NS_1]);
+  });
+});
+
+describe("closeNamespace 并发护栏(R1)", () => {
+  it("非 force:在途调用阻断关闭,目录占用保留;force:正常关闭并释放", async () => {
+    runInNs(NS_1, () => {
+      const st = getProfileState("default");
+      st.browser = fakeBrowser();
+      st.launchedUserDataDir = DIR_1;
+      noteToolStart(); // 模拟:close 的 await 窗口内有新工具调用进入
+    });
+    userDataDirOwnersOf().set(DIR_1, NS_1);
+    // 非 force(Reaper/容量闸路径):在途即中止 —— 不关浏览器、不清条目、不释放占用
+    await closeNamespace(nsOf(NS_1));
+    expect(nsOf(NS_1).profiles.get("default")?.browser).not.toBeNull();
+    expect(userDataDirOwnersOf().get(DIR_1)).toBe(NS_1);
+    // force(browser_close 自身关闭意图):无视在途正常关闭
+    await closeNamespace(nsOf(NS_1), { force: true });
+    expect(nsOf(NS_1).profiles.size).toBe(0);
+    expect(userDataDirOwnersOf().has(DIR_1)).toBe(false);
+    runInNs(NS_1, () => noteToolEnd());
   });
 });
 

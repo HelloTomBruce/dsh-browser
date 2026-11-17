@@ -8,12 +8,14 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   activePage,
   addNetworkEntry,
+  clearPendingLoginWait,
   currentProfileOf,
   getProfileState,
   historyOf,
   networkEntries,
   panelFocus,
   registerTabPage,
+  setPendingLoginWait,
   setCurrentProfile,
   stateOf,
   tabList,
@@ -167,5 +169,22 @@ describe("实时画面焦点(panelFocus,设计文档 6.6)", () => {
       st.activeId = null;
     });
     expect(panelFocus()).toBeNull();
+  });
+
+  it("人工挂起优先(R4):等待中的会话优先成为焦点,即使活跃度更旧", () => {
+    asSession(execOf(AGENT_A), () => {
+      registerTabPage(stateOf(), makeFakePage("https://a.example/recent"));
+    });
+    asSession(execOf(AGENT_B), () => {
+      registerTabPage(stateOf(), makeFakePage("https://b.example/waiting"));
+      setPendingLoginWait({ id: "lw-focus", instruction: "x", startedAt: Date.now() });
+    });
+    nsOf(resolveNsKey(execOf(AGENT_A), CONFIG)).lastTouchAt = 9_000; // A 活跃度更新
+    nsOf(resolveNsKey(execOf(AGENT_B), CONFIG)).lastTouchAt = 1_000;
+    const focus = panelFocus();
+    expect(focus?.ns.key).toBe(AGENT_B); // 挂起优先:画面跟随等待人工的会话
+    expect(focus?.page.url()).toBe("https://b.example/waiting");
+    asSession(execOf(AGENT_B), () => clearPendingLoginWait());
+    expect(panelFocus()?.ns.key).toBe(AGENT_A); // 挂起解除后回到活跃度规则
   });
 });

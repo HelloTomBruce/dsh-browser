@@ -2,8 +2,8 @@
 import type { ReefContext, PlainToolDefinition, ToolRunContext } from "../lib/types.js";
 import type { BrowserConfig } from "./types.js";
 import { setToolsLogger } from "../lib/tools.js";
-import { recordCall, isRecording, activePage, noteAgentAction, pageRef, noteToolStart, noteToolEnd, stateOf } from "./session.js";
-import { runInNs, resolveNsKey } from "./session/namespace.js";
+import { recordCall, isRecording, activePage, noteAgentAction, pageRef, noteToolStart, noteToolEnd, stateOf, savedRecordings } from "./session.js";
+import { runInNs, resolveNsKey, SHARED_NS } from "./session/namespace.js";
 import { sessionTracer } from "./session/tracer.js";
 import {
   openTool, snapshotTool, clickTool, typeTool, pressTool, selectTool, evalTool,
@@ -85,6 +85,9 @@ export function registerTools(ctx: ReefContext, config: BrowserConfig) {
       noteToolStart();
       const domTool = AGENT_DOM_TOOLS.has(def.name);
       if (domTool) noteAgentAction();
+      // 在途计数与打点整体纳入 try/finally:审批闸(confirmGate)拒绝/超时抛错
+      // 也必须归零 —— 否则一次被拒的审批就让该会话浏览器永不回收/驱逐、面板重跑永久 409
+      try {
       if (config.confirmMode === "auto" || (config.confirmPolicies && config.confirmPolicies.length > 0)) {
         await confirmGate(config, def.name, args);
       }
@@ -133,6 +136,7 @@ export function registerTools(ctx: ReefContext, config: BrowserConfig) {
           error: error instanceof Error ? error.message : String(error),
         });
         throw error;
+      }
       } finally {
         if (domTool) noteAgentAction();
         noteToolEnd();
@@ -188,9 +192,14 @@ export function registerTools(ctx: ReefContext, config: BrowserConfig) {
     stepImpls[name] = replayGate(name, fn);
   }
 
-  setRerunHandler((req) =>
-    replayTool({ name: req.source, ...(req.retryOf !== undefined ? { retryOf: req.retryOf } : {}) }, stepImpls, config),
-  );
+  setRerunHandler((req) => {
+    // 面板无 ALS 上下文:重跑路由到录制所属会话 ns(保存时的 sessionId 元数据),
+    // 步骤在正确的浏览器/登录态上回放;旧录制或 MCP shared 录制落 shared 桶。
+    const owner = savedRecordings.get(req.source)?.sessionId;
+    return runInNs(owner ?? SHARED_NS, () =>
+      replayTool({ name: req.source, ...(req.retryOf !== undefined ? { retryOf: req.retryOf } : {}) }, stepImpls, config),
+    );
+  });
 
   // 领域定义组装
   const toolFactories = [

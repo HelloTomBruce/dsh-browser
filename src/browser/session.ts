@@ -425,7 +425,7 @@ async function ensureBrowserCapacity(name: string, nsKey: NsKey, config: Browser
       .sort((a, b) => nsIdleMs(b, now) - nsIdleMs(a, now)); // 最久 idle 先驱逐
     if (candidates.length === 0) {
       const err = new Error(
-        `dsh-browser: 已达并发浏览器上限(maxBrowsers=${max}),其余会话均不可驱逐(有人工挂起或在途调用),` +
+        `dsh-browser: 已达并发浏览器上限(maxBrowsers=${max}),且无可驱逐的会话浏览器(占用方均有人工挂起或在途调用,含本会话的其他浏览器 —— 见下方明细),` +
           `无法为会话 ${shortNs(nsKey)} 启动浏览器。占用明细:\n${occupantLines(now).join("\n")}\n` +
           `出路:调大 maxBrowsers;或让闲置会话 browser_close 释放;或等对方人工挂起完成后再试`,
       ) as Error & { code: string; maxBrowsers: number; occupants: string[] };
@@ -509,6 +509,7 @@ export async function launchProfile(name: string, config: BrowserConfig): Promis
         state.channel = options.channel ?? options.executablePath ?? "bundled";
         // 启动成功后登记目录占用(跨 ns 冲突检测数据源;closeNamespace 时释放)
         if (userDataDirAbs !== "") userDataDirOwnersOf().set(userDataDirAbs, nsKey);
+        state.launchedUserDataDir = userDataDirAbs !== "" ? userDataDirAbs : undefined;
         return;
       }
       const browser = await pw.chromium.launch(options);
@@ -516,6 +517,7 @@ export async function launchProfile(name: string, config: BrowserConfig): Promis
       state.context = null;
       state.persistent = false;
       state.channel = options.channel ?? options.executablePath ?? "bundled";
+      state.launchedUserDataDir = undefined; // 非持久化启动清除旧认领
       return;
     } catch (error) {
       const label = options.channel ?? options.executablePath ?? "bundled";
@@ -567,6 +569,9 @@ function pruneClosedPages(state: ProfileState): void {
  * 会话画面,而不是锚死 shared 桶;无人持有页面时返回 null(画面停喂)。
  */
 export function panelFocus(): { ns: Namespace; page: Page } | null {
+  // 人工挂起优先:面板画面跟随「正在等待人工」的会话(登录等待要用户在
+  // 对应页面操作;点选教学的坐标也换算在该页上),其次按 lastTouchAt 最新。
+  let waiting: { ns: Namespace; page: Page } | null = null;
   let best: { ns: Namespace; page: Page } | null = null;
   for (const ns of namespacesOf().values()) {
     const state = ns.profiles.get(ns.currentProfile);
@@ -576,9 +581,13 @@ export function panelFocus(): { ns: Namespace; page: Page } | null {
       ? (page as { isClosed: () => boolean }).isClosed()
       : false;
     if (closed) continue;
+    if (waiting === null && hasPendingHumanWait(ns)) {
+      waiting = { ns, page };
+      continue;
+    }
     if (best === null || ns.lastTouchAt > best.ns.lastTouchAt) best = { ns, page };
   }
-  return best;
+  return waiting ?? best;
 }
 
 /** 实时画面流跟随焦点页(推模型:session 层在标签变化点主动重新解析焦点,
@@ -682,10 +691,18 @@ export async function tabList() {
   return tabs;
 }
 
-/** 关闭一个命名空间的全部浏览器与状态(不摘除注册表条目,保留 ns 元数据供冷启)。 */
-export async function closeNamespace(ns: Namespace): Promise<void> {
+/** 关闭一个命名空间的全部浏览器与状态(不摘除注册表条目,保留 ns 元数据供冷启)。
+ *
+ * 并发护栏:Reaper/容量闸在调用前检查「无在途调用」,但 close 过程有多次 await,
+ * 窗口内同 ns 的新工具调用可能完成 noteToolStart → 冷启新浏览器并写回同一
+ * state 对象 —— 因此 force(调用方自己 browser_close)之外,每个条目关闭前
+ * 与收尾前都复查在途计数,在途即中止本次关闭:剩余条目与并发新增的浏览器
+ * 保持原状,目录占用按「是否仍有在世浏览器认领」保留,绝不吞掉并发新增。
+ */
+export async function closeNamespace(ns: Namespace, opts: { force?: boolean } = {}): Promise<void> {
   ns.namedContexts.clear();
-  for (const state of ns.profiles.values()) {
+  for (const state of [...ns.profiles.values()]) {
+    if (opts.force !== true && ns.collaboration.toolInFlight > 0) return; // 中止:留给下一轮
     const { browser, context } = state;
     state.browser = null;
     state.context = null;
@@ -703,24 +720,35 @@ export async function closeNamespace(ns: Namespace): Promise<void> {
       /* already closed */
     }
   }
-  ns.profiles.clear();
-  // 释放本 ns 登记的 userDataDir 占用,其他会话即可启动同一持久化目录
+  // 最后一段 await 窗口的复查;以下收尾全程同步(事件循环原子,无再穿插)
+  if (opts.force !== true && ns.collaboration.toolInFlight > 0) return;
+  for (const [name, state] of [...ns.profiles.entries()]) {
+    // await 窗口内被并发冷启重新填充的条目保留(浏览器在世);其余按冷启语义摘除
+    if (state.browser === null && state.context === null) ns.profiles.delete(name);
+  }
+  // 释放本 ns 名下、且无在世浏览器认领的 userDataDir 占用
   for (const [dir, owner] of userDataDirOwnersOf()) {
-    if (owner === ns.key) userDataDirOwnersOf().delete(dir);
+    if (owner !== ns.key) continue;
+    const claimed = [...ns.profiles.values()].some(
+      (ps) => ps.launchedUserDataDir === dir && (ps.browser !== null || ps.context !== null),
+    );
+    if (!claimed) userDataDirOwnersOf().delete(dir);
   }
 }
 
-/** 关闭当前命名空间(browser_close 语义:只影响调用方会话)。 */
+/** 关闭当前命名空间(browser_close 语义:只影响调用方会话;force = 自身关闭
+ * 意图不受包装层在途计数阻断)。关闭后实时画面重算焦点(跟随仍存活的最近
+ * 活跃会话;全部无页则停流),不再全局 stop 掐掉其他会话的推流。 */
 export async function closeBrowser(): Promise<void> {
-  await screencastManager.stop().catch(() => {});
-  await closeNamespace(nsOf());
+  await closeNamespace(nsOf(), { force: true });
+  void screencastManager.syncTo(panelFocus()?.page ?? null);
 }
 
 /** 关闭全部命名空间的浏览器(插件 dispose / 配置重载的进程级清理)。 */
 export async function closeAllNamespaces(): Promise<void> {
   await screencastManager.stop().catch(() => {});
   for (const ns of namespacesOf().values()) {
-    await closeNamespace(ns);
+    await closeNamespace(ns, { force: true });
   }
 }
 
@@ -748,9 +776,9 @@ export function setLastFormFields(fields: FormField[]): void {
 export function setCurrentProfile(name: string): void {
   const ns = nsOf();
   ns.currentProfile = name;
-  // profile 切换不经 registerTabPage,单独通知实时画面流跟随新 profile 的活动页
+  // profile 切换与标签变化同口径:重算全局焦点(panelFocus),不旁路直推本 ns
   const state = stateOf();
-  void screencastManager.syncTo(state.pages.get(state.activeId ?? -1) ?? null);
+  syncScreencast(state);
 }
 
 // ---------------------------------------------------------------------------

@@ -240,6 +240,8 @@ export async function waitForLoginTool(config: BrowserConfig, args: Record<strin
     );
   }
   const page = await getPage(config);
+  // 推流焦点同步到登录页:用户在面板大图上看到的就是要操作的页面
+  void screencastManager.syncTo(page);
   const state = stateOf();
   const result = await runWaitForLoginOnPage(page, args, (newPage) => {
     if (![...state.pages.values()].includes(newPage)) {
@@ -339,6 +341,8 @@ export async function pauseForHumanTool(config: BrowserConfig, args: Record<stri
     throw new Error("缺少 instruction: 请说明需要人工完成什么操作(如「请输入短信验证码」)");
   }
   const page = await getPage(config);
+  // 推流焦点同步到等待页:人工接管(验证码/二次确认)要看着画面操作
+  void screencastManager.syncTo(page);
   const result = await runPauseOnPage(page, args);
   return {
     completed: result.completed,
@@ -511,6 +515,9 @@ export async function pickToolOnPage(
   const deviceHeight = viewport?.height ?? (Number(meta?.deviceHeight) || 0);
   // 面板人工等待单槽:其他会话已有挂起的人工等待时结构化报错(设计文档 6.5)
   assertHumanWaitSlotAvailable("点选教学");
+  // 推流焦点显式同步到本页:大图上的像素属于本页,坐标换算(elementFromPoint)
+  // 也在本页执行 —— 焦点若停在别的会话页,用户会"照着 A 画面点出 B 的元素"
+  void screencastManager.syncTo(page);
   setPendingPick({
     id,
     instruction,

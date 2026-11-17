@@ -38,20 +38,31 @@ export function registerBrowserApi(ctx: ReefContext, base: string) {
       handler: async (req: IncomingMessage, res: ServerResponse) => {
         const path = urlPath(req);
         if (path === `${base}/status`) {
+          // scope=session 下浏览器开在会话 ns,shared 恒空 —— open/tabs/url
+          // 必须以焦点页(panelFocus,跨 ns)派生,否则 status.open:false 会让
+          // 面板把实时画面整体关掉,而登录等待/审批卡却照常弹出(主场景回归)。
           const state = await statusTool();
-          // 附带人工接管等待状态(等待期间面板展示提示语)与实时画面焦点
-          // (跟随最近活跃 ns;面板角标 session:<id8> 的数据源)。
           const focus = panelFocus();
           let focusUrl = "";
+          let view: Record<string, unknown> = state;
           if (focus !== null) {
+            const st = focus.ns.profiles.get(focus.ns.currentProfile);
             try {
               focusUrl = focus.page.url();
             } catch {
               /* ignore */
             }
+            view = {
+              ...state,
+              open: true,
+              profile: focus.ns.currentProfile,
+              channel: st?.channel ?? "",
+              tabs: st?.pages.size ?? 1,
+              url: focusUrl,
+            };
           }
           sendJson(res, 200, {
-            ...state,
+            ...view,
             pause: currentPause(),
             focus:
               focus !== null

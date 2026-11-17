@@ -151,6 +151,11 @@ export interface ProfileState {
   traces: TracerStepTraceEntry[];
   /** 进行中步骤快照(原 sessionTracer.activeStepByProfile)。 */
   activeStep: TracerActiveStep | null;
+  /**
+   * 本 profile 在世浏览器认领的持久化目录(launchProfile 成功后记录,
+   * closeNamespace 部分中止时据此保留并发新启动的目录占用;无浏览器时悬空无害)。
+   */
+  launchedUserDataDir?: string;
 }
 
 /** 命名隔离上下文(browser_context):同一浏览器内 cookies/storage 隔离的标签组。 */
