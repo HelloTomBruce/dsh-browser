@@ -5,9 +5,9 @@ import { mkdtempSync, rmSync, chmodSync, mkdirSync, symlinkSync, writeFileSync }
 import { tmpdir, hostname } from "node:os";
 import { join } from "node:path";
 import { afterEach } from "vitest";
-import { doctorTool, checkExecutable, checkWritableDir, checkSingletonLock, setDoctorProbe } from "../src/browser/tools.js";
+import { doctorTool, checkExecutable, checkWritableDir, checkSingletonLock, checkAutoProfiles, setDoctorProbe } from "../src/browser/tools.js";
 import { getProfileState, setPendingLoginWait } from "../src/browser/session.js";
-import { SHARED_NS, nsOf, nsRegistryOf, runInNs } from "../src/browser/session/namespace.js";
+import { SHARED_NS, nsOf, nsRegistryOf, runInNs, userDataDirOwnersOf } from "../src/browser/session/namespace.js";
 import type { BrowserConfig } from "../src/browser/types.js";
 
 const CONFIG: BrowserConfig = { channel: "auto", headless: true, timeoutMs: 5000 };
@@ -98,6 +98,27 @@ describe("checkSingletonLock", () => {
     writeFileSync(join(dir, "lockfile"), String(process.pid));
     const r = checkSingletonLock(dir);
     expect(r.ok).toBe(false);
+  });
+});
+
+describe("checkAutoProfiles(路线 B2 目录清单)", () => {
+  it("根目录不存在 → 信息性通过", () => {
+    const r = checkAutoProfiles(join(tmp, "no-auto-root"));
+    expect(r.ok).toBe(true);
+    expect(r.detail).toContain("无 auto 会话目录");
+  });
+
+  it("目录清单 + 占用状态标注", () => {
+    const root = join(tmp, "auto");
+    mkdirSync(join(root, "aaaaaaaa"), { recursive: true });
+    mkdirSync(join(root, "bbbbbbbb"), { recursive: true });
+    userDataDirOwnersOf().set(join(root, "aaaaaaaa"), "oc-sess-aaaaaaaa");
+    const r = checkAutoProfiles(root);
+    expect(r.ok).toBe(true);
+    expect(r.detail).toContain("2 个 auto 会话目录");
+    expect(r.detail).toContain("aaaaaaaa(占用中:会话 oc-sess-)"); // shortNs 8 位展示
+    expect(r.detail).toContain("bbbbbbbb(空闲)");
+    userDataDirOwnersOf().delete(join(root, "aaaaaaaa"));
   });
 });
 
@@ -217,5 +238,55 @@ describe("doctorTool namespaces 区块(P2 可观测,设计文档 6.7)", () => {
     const check = (r.checks as any[]).find((c) => c.name === "namespaces");
     expect(check.ok).toBe(true);
     expect(check.detail).toContain("shared");
+  });
+
+  it("≥2 个会话共享同一 userDataDir → profile-sharing 预警(信息性,含两条路线出路)", async () => {
+    const cfg = { ...CONFIG, workspaceDir: tmp, userDataDir: tmp };
+    runInNs("doctor-cccc3333", () => {
+      getProfileState("default");
+    });
+    runInNs("doctor-dddd4444", () => {
+      getProfileState("default");
+    });
+    const r = await doctorTool(cfg, {});
+    const warn = (r.checks as any[]).find((c) => c.name === "profile-sharing");
+    expect(warn).toBeDefined();
+    expect(warn.ok).toBe(true); // 信息性:不进失败统计
+    expect(warn.detail).toContain(`共享 userDataDir ${tmp}`);
+    expect(warn.detail).toContain("autoProfile");
+    expect(warn.detail).toContain("DSH_BROWSER_DEFAULT_PROFILE");
+  });
+
+  it("异名 profile 但显式配同一目录 → 仍然预警(按解析目录聚合,不比名字)", async () => {
+    const cfg = {
+      ...CONFIG,
+      workspaceDir: tmp,
+      userDataDir: tmp,
+      profiles: { work: { userDataDir: tmp }, personal: { userDataDir: tmp } },
+    };
+    runInNs("doctor-gggg7777", () => {
+      nsOf().currentProfile = "work";
+      getProfileState("work");
+    });
+    runInNs("doctor-hhhh8888", () => {
+      nsOf().currentProfile = "personal";
+      getProfileState("personal");
+    });
+    const r = await doctorTool(cfg as any, {});
+    expect((r.checks as any[]).find((c) => c.name === "profile-sharing")).toBeDefined();
+  });
+
+  it("各会话 profile 解析到不同目录 → 不出共享预警", async () => {
+    const cfg = { ...CONFIG, workspaceDir: tmp, userDataDir: tmp };
+    runInNs("doctor-eeee5555", () => {
+      nsOf().currentProfile = "work";
+      getProfileState("work");
+    });
+    runInNs("doctor-ffff6666", () => {
+      nsOf().currentProfile = "personal";
+      getProfileState("personal");
+    });
+    const r = await doctorTool(cfg, {});
+    expect((r.checks as any[]).find((c) => c.name === "profile-sharing")).toBeUndefined();
   });
 });

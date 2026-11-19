@@ -17,6 +17,7 @@ vi.mock("playwright-core", () => ({
       hoisted.launchPersistentContextArgs.push(args);
       return {
         pages: () => [],
+        on: () => {},
         newPage: async () => makeFakePage(),
         close: async () => {},
       };

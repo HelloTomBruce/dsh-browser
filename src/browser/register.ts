@@ -3,7 +3,7 @@ import type { ReefContext, PlainToolDefinition, ToolRunContext } from "../lib/ty
 import type { BrowserConfig } from "./types.js";
 import { setToolsLogger } from "../lib/tools.js";
 import { recordCall, isRecording, activePage, noteAgentAction, pageRef, noteToolStart, noteToolEnd, stateOf, savedRecordings } from "./session.js";
-import { runInNs, resolveNsKey, SHARED_NS } from "./session/namespace.js";
+import { applyProfileBinding, runInNs, resolveNsKey, SHARED_NS } from "./session/namespace.js";
 import { sessionTracer } from "./session/tracer.js";
 import {
   openTool, snapshotTool, clickTool, typeTool, pressTool, selectTool, evalTool,
@@ -79,69 +79,74 @@ export function registerTools(ctx: ReefContext, config: BrowserConfig) {
   function register(def: PlainToolDefinition) {
     if (config.toolset === "core" && !CORE_TOOLS.has(def.name)) return;
     const original = def.execute;
-    def.execute = async (args: any, exec: ToolRunContext) =>
-      runInNs(resolveNsKey(exec, config), async () => {
-      const t0 = Date.now();
-      noteToolStart();
-      const domTool = AGENT_DOM_TOOLS.has(def.name);
-      if (domTool) noteAgentAction();
-      // 在途计数与打点整体纳入 try/finally:审批闸(confirmGate)拒绝/超时抛错
-      // 也必须归零 —— 否则一次被拒的审批就让该会话浏览器永不回收/驱逐、面板重跑永久 409
-      try {
-      if (config.confirmMode === "auto" || (config.confirmPolicies && config.confirmPolicies.length > 0)) {
-        await confirmGate(config, def.name, args);
-      }
-      sessionTracer.startStep(stateOf(), def.name, args, activePage());
-      if (PREVIEW_TOOLS.has(def.name)) {
-        const page = activePage();
-        const selector =
-          typeof args?.selector === "string" && args.selector
-            ? args.selector
-            : def.name === "browser_drag" && typeof args?.source === "string" && args.source
-              ? args.source
-              : typeof args?.ref === "string" && args.ref && page !== null
-                ? (pageRef(page, args.ref)?.selector ?? "")
-                : "";
-        if (selector !== "") {
-          const label = `${def.name.replace(/^browser_/, "")} ${args?.ref ? `[${args.ref}] ` : ""}${args?.key ?? args?.value ?? args?.text ?? args?.source ?? ""}`.trim();
-          previewHighlight(page, selector, label);
-        }
-      }
-      try {
-        const result = await original(args, exec);
-        void sessionTracer.endStep(stateOf(), true, undefined, activePage());
-        const call = recordCall({ tool: def.name, args, ok: true, ms: Date.now() - t0, ts: Date.now() });
-        if (isRecording() && SELECTOR_STEP_TOOLS.has(def.name) && typeof args?.selector === "string") {
-          const page = activePage();
-          if (page !== null) {
-            const hintResult = await captureSelectorHint(page, String(args.selector));
-            if (hintResult !== null) call.meta = { hint: hintResult };
-          }
-        }
-        return result;
-      } catch (error) {
-        void sessionTracer.endStep(
-          stateOf(),
-          false,
-          error instanceof Error ? error.message : String(error),
-          activePage(),
-          (error as any)?.locationFailure,
-        );
-        recordCall({
-          tool: def.name,
-          args,
-          ok: false,
-          ms: Date.now() - t0,
-          ts: Date.now(),
-          error: error instanceof Error ? error.message : String(error),
-        });
-        throw error;
-      }
-      } finally {
+    def.execute = async (args: any, exec: ToolRunContext) => {
+      const nsKey = resolveNsKey(exec, config);
+      // profile 自动绑定(路线 B1/B2):defaultProfile/autoProfile 在首个工具调用时
+      // 落位(pinned 会话不改写);缺省 "default" 为零开销路径
+      applyProfileBinding(nsKey, config);
+      return runInNs(nsKey, async () => {
+        const t0 = Date.now();
+        noteToolStart();
+        const domTool = AGENT_DOM_TOOLS.has(def.name);
         if (domTool) noteAgentAction();
-        noteToolEnd();
-      }
+        // 在途计数与打点整体纳入 try/finally:审批闸(confirmGate)拒绝/超时抛错
+        // 也必须归零 —— 否则一次被拒的审批就让该会话浏览器永不回收/驱逐、面板重跑永久 409
+        try {
+          if (config.confirmMode === "auto" || (config.confirmPolicies && config.confirmPolicies.length > 0)) {
+            await confirmGate(config, def.name, args);
+          }
+          sessionTracer.startStep(stateOf(), def.name, args, activePage());
+          if (PREVIEW_TOOLS.has(def.name)) {
+            const page = activePage();
+            const selector =
+              typeof args?.selector === "string" && args.selector
+                ? args.selector
+                : def.name === "browser_drag" && typeof args?.source === "string" && args.source
+                  ? args.source
+                  : typeof args?.ref === "string" && args.ref && page !== null
+                    ? (pageRef(page, args.ref)?.selector ?? "")
+                    : "";
+            if (selector !== "") {
+              const label = `${def.name.replace(/^browser_/, "")} ${args?.ref ? `[${args.ref}] ` : ""}${args?.key ?? args?.value ?? args?.text ?? args?.source ?? ""}`.trim();
+              previewHighlight(page, selector, label);
+            }
+          }
+          try {
+            const result = await original(args, exec);
+            void sessionTracer.endStep(stateOf(), true, undefined, activePage());
+            const call = recordCall({ tool: def.name, args, ok: true, ms: Date.now() - t0, ts: Date.now() });
+            if (isRecording() && SELECTOR_STEP_TOOLS.has(def.name) && typeof args?.selector === "string") {
+              const page = activePage();
+              if (page !== null) {
+                const hintResult = await captureSelectorHint(page, String(args.selector));
+                if (hintResult !== null) call.meta = { hint: hintResult };
+              }
+            }
+            return result;
+          } catch (error) {
+            void sessionTracer.endStep(
+              stateOf(),
+              false,
+              error instanceof Error ? error.message : String(error),
+              activePage(),
+              (error as any)?.locationFailure,
+            );
+            recordCall({
+              tool: def.name,
+              args,
+              ok: false,
+              ms: Date.now() - t0,
+              ts: Date.now(),
+              error: error instanceof Error ? error.message : String(error),
+            });
+            throw error;
+          }
+        } finally {
+          if (domTool) noteAgentAction();
+          noteToolEnd();
+        }
       });
+    };
     tools!.register(def);
   }
 

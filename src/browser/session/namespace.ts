@@ -16,6 +16,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ToolRunContext } from "../../lib/types.js";
 import type { BrowserConfig, FormField, NamedContext, ProfileState, SelectorHint } from "../types.js";
+import { autoProfileNameOf } from "./profile.js";
 
 /** 命名空间 key:DSH SessionId 原文,或 "shared"。 */
 export type NsKey = string;
@@ -113,6 +114,11 @@ export interface Namespace {
   key: NsKey;
   /** 当前 profile 名(原 session.ts 模块级 currentProfile)。 */
   currentProfile: string;
+  /**
+   * 用户是否显式切换过 profile(browser_profile use)。置位后 defaultProfile /
+   * autoProfile 的自动绑定不再改写 —— 显式选择永远赢过自动绑定。
+   */
+  profilePinned: boolean;
   /** profile 名 → 会话状态(原 session.ts 模块级 profileStates)。 */
   profiles: Map<string, ProfileState>;
   /** 命名隔离上下文(browser_context;原 session.ts 模块级 namedContexts)。 */
@@ -168,6 +174,7 @@ export function nsOf(key: NsKey = currentNsKey()): Namespace {
     ns = {
       key,
       currentProfile: "default",
+      profilePinned: false,
       profiles: new Map(),
       namedContexts: new Map(),
       savedForms: new Map(),
@@ -213,6 +220,34 @@ export function resolveNsKey(exec: ToolRunContext | undefined, config: BrowserCo
   const transportId = (exec as { transportSessionId?: unknown } | undefined)?.transportSessionId;
   if (typeof transportId === "string" && transportId !== "") return transportId;
   return SHARED_NS;
+}
+
+// autoProfile 派生名/目录与路径净化集中在 session/profile.ts(单一来源);
+// 这里重导出保持既有 import 面不变。
+export { autoProfileNameOf, autoProfileUserDataDir, effectiveUserDataDir, profileConfig, resolveProfileUserDataDir } from "./profile.js";
+
+/**
+ * profile 自动绑定(路线 B1/B2,docs/design/parallel-browser-two-routes.md §2.2):
+ * 把未显式选择 profile 的会话落到实例/会话专属 profile,让并发各用各的 userDataDir,
+ * SingletonLock 互不相干。优先级:autoProfile(B2,scope=session 且非 shared 桶)
+ * > defaultProfile(B1)> "default"(现状)。已 pinned(用户显式 browser_profile use)
+ * 的会话不改写 —— 显式选择永远赢过自动绑定。
+ * 种子点:register.ts 工具包装层(所有 live 调用的唯一必经点);缺省值 "default"
+ * 不写(保持 nsOf 的初始值,零开销路径)。
+ */
+export function applyProfileBinding(nsKey: NsKey, config: BrowserConfig | undefined): void {
+  const ns = nsOf(nsKey);
+  if (ns.profilePinned) return;
+  // 已有活浏览器时不改绑:改绑只是换指针,旧浏览器不会关闭 —— 会留下看不见的
+  // 第二只浏览器并继续占着它的 userDataDir(直到 Reaper 回收)。配置变更的
+  // 正规路径是 index.ts 的 LAUNCH_CONFIG_KEYS(改动即关闭旧浏览器)后再绑定。
+  if ([...ns.profiles.values()].some((ps) => ps.browser !== null || ps.context !== null)) return;
+  if (config?.autoProfile === true && config.scope !== "shared" && nsKey !== SHARED_NS) {
+    ns.currentProfile = autoProfileNameOf(nsKey);
+    return;
+  }
+  const dp = typeof config?.defaultProfile === "string" && config.defaultProfile !== "" ? config.defaultProfile : "default";
+  if (dp !== "default") ns.currentProfile = dp;
 }
 
 /** 是否有人机协作挂起(登录等待/审批/点选/人工接管);Reaper 回收豁免 + 驱逐不可驱逐判定。 */

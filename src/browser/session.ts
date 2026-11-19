@@ -1,5 +1,6 @@
 // dsh-browser · 浏览器 — 会话与标签页管理 (核心调度与门面)
 import { readdirSync, rmSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Browser, Page, Request } from "playwright-core";
 import type { BrowserConfig, ProfileState, DownloadEntry, FormField, NavEntry, RefEntry, ReplayStep, SelectorHint, NetworkEntry, NamedContext } from "./types.js";
@@ -11,12 +12,16 @@ export * from "./session/recorder.js";
 export * from "./session/screenshot.js";
 export * from "./session/target.js";
 export * from "./session/semantic.js";
+export * from "./session/profile.js";
 
 import { clearPageRefs, clearPageMarks, bumpPageNav, markStableNav, noteExternalNav } from "./session/cache.js";
 import { HUMAN_BINDING, handleHumanEvent, installHumanRecorder } from "./session/recorder.js";
 import { sessionTracer } from "./session/tracer.js";
 import { screencastManager } from "./session/screencast.js";
 import { nsOf, nsRegistryOf, runInNs, currentNsKey, shortNs, userDataDirOwnersOf, hasPendingHumanWait, nsIdleMs, type Namespace, type NsKey } from "./session/namespace.js";
+import { probeSingletonLock, reclaimStaleSingleton, singletonLockOccupiedError } from "./session/singleton.js";
+import { profileConfig } from "./session/profile.js";
+import { dirEvictGraceMs, evictableNamespace, liveBrowserSlots, occupantLines } from "./session/eviction.js";
 
 // ---------------------------------------------------------------------------
 // 会话命名空间(多会话隔离):模块级单例状态已迁入 Namespace(ns-core,
@@ -72,16 +77,6 @@ export function addNetworkEntry(profile: string, entry: NetworkEntry, ns: Namesp
 
 export function clearNetwork(profile: string, ns: Namespace = nsOf()): void {
   getProfileState(profile, ns).network = [];
-}
-
-export function profileConfig(config: BrowserConfig, name: string): BrowserConfig {
-  const named = config.profiles?.[name];
-  if (!named || typeof named !== "object") return { ...config };
-  return {
-    ...config,
-    ...named,
-    profiles: config.profiles,
-  };
 }
 
 export function getProfileState(name: string, ns: Namespace = nsOf()): ProfileState {
@@ -380,32 +375,9 @@ export function viewportOptionOf(
   );
 }
 
-/** 在世浏览器槽位清单(全部 ns;可排除某 ns 的某 profile —— 替换式重启不占新名额)。 */
-function liveBrowserSlots(exclude?: { nsKey: NsKey; profile: string }): { ns: Namespace; profile: string }[] {
-  const slots: { ns: Namespace; profile: string }[] = [];
-  for (const ns of namespacesOf().values()) {
-    for (const [profile, ps] of ns.profiles) {
-      if (ps.browser === null && ps.context === null) continue;
-      if (exclude !== undefined && ns.key === exclude.nsKey && profile === exclude.profile) continue;
-      slots.push({ ns, profile });
-    }
-  }
-  return slots;
-}
-
-/** 占用明细行(结构化错误用):每 ns 一行 — 短 id / 标签数 / idle / 挂起状态。 */
-function occupantLines(now: number): string[] {
-  return [...namespacesOf().values()]
-    .filter((ns) => ns.profiles.size > 0)
-    .map((ns) => {
-      const tabs = [...ns.profiles.values()].reduce((sum, ps) => sum + ps.pages.size, 0);
-      const status = hasPendingHumanWait(ns)
-        ? "人工挂起"
-        : ns.collaboration.toolInFlight > 0
-          ? "工具在途"
-          : "空闲";
-      return `  - 会话 ${shortNs(ns.key)}: ${tabs} 个标签,空闲 ${(nsIdleMs(ns, now) / 1000).toFixed(0)}s,${status}`;
-    });
+/** 调试日志(决策点 D4:驱逐/回收等关键自愈决策留痕;DSH_BROWSER_DEBUG=1 时输出 stderr)。 */
+function debugLog(msg: string): void {
+  if (process.env.DSH_BROWSER_DEBUG) console.error(`[dsh-browser] ${new Date().toISOString()} ${msg}`);
 }
 
 /**
@@ -419,9 +391,9 @@ async function ensureBrowserCapacity(name: string, nsKey: NsKey, config: Browser
   let live = liveBrowserSlots({ nsKey, profile: name });
   while (live.length >= max) {
     const now = Date.now();
-    // 候选 ns:无人工挂起、无在途调用(在途调用正用着浏览器,不能从脚下抽走)
+    // 候选 ns:可驱逐判定(无人工挂起 + 无在途调用,宽限 0 = 打满即逐最久 idle)
     const candidates = [...new Set(live.map((s) => s.ns))]
-      .filter((ns) => !hasPendingHumanWait(ns) && ns.collaboration.toolInFlight === 0)
+      .filter((ns) => evictableNamespace(ns, now, 0))
       .sort((a, b) => nsIdleMs(b, now) - nsIdleMs(a, now)); // 最久 idle 先驱逐
     if (candidates.length === 0) {
       const err = new Error(
@@ -456,19 +428,61 @@ export async function launchProfile(name: string, config: BrowserConfig): Promis
   if (userDataDirAbs !== "") {
     const owner = userDataDirOwnersOf().get(userDataDirAbs);
     if (owner !== undefined && owner !== nsKey) {
-      const err = new Error(
-        `dsh-browser: 持久化目录 ${userDataDirAbs} 正被会话 ${shortNs(owner)} 使用,无法并行启动同一 userDataDir` +
-          `(Chromium 单例锁会互踢)。三条出路:1) 为并发会话配置独立的 profiles.userDataDir(登录态各自隔离);` +
-          `2) 设 scope:"shared" 全局单桶,多会话串行共用同一浏览器;` +
-          `3) 错峰使用 —— 先让对方会话 browser_close 释放目录后再启动`,
-      ) as Error & { code: string; occupiedBy: string; userDataDir: string };
-      err.code = "userDataDirOccupied";
-      err.occupiedBy = owner;
-      err.userDataDir = userDataDirAbs;
-      throw err;
+      // 目录占用自愈(决策点 D1/D4):占用方多数是其他会话用完没关的空闲浏览器
+      // (Reaper TTL 默认 30 分钟,期间新会话全被阻塞)。满足「无人工挂起 +
+      // 无在途调用 + idle ≥ 宽限(默认 5 分钟,不超过 idleTtlMs)」先驱逐再启动;
+      // 任一保护条件命中则维持下方结构化错误(occupantLines 有在途/挂起明细)。
+      const ownerNs = namespacesOf().get(owner);
+      if (ownerNs !== undefined && evictableNamespace(ownerNs, Date.now(), dirEvictGraceMs(config))) {
+        debugLog(`目录占用自愈:会话 ${shortNs(nsKey)} 驱逐空闲占用方 ${shortNs(owner)} 释放 ${userDataDirAbs}`);
+        await closeNamespace(ownerNs).catch(() => {});
+      }
+      // 驱逐成功 → 占用登记已释放,继续正常启动;closeNamespace 在 await 窗口内
+      // 被并发在途调用中止时占用保留 → 落回结构化错误(owner 取当前值防漂移)
+      const stillOwner = userDataDirOwnersOf().get(userDataDirAbs);
+      if (stillOwner !== undefined && stillOwner !== nsKey) {
+        const err = new Error(
+          `dsh-browser: 持久化目录 ${userDataDirAbs} 正被会话 ${shortNs(stillOwner)} 使用,无法并行启动同一 userDataDir` +
+            `(Chromium 单例锁会互踢)。三条出路:1) 为并发会话配置独立的 profiles.userDataDir(登录态各自隔离);` +
+            `2) 设 scope:"shared" 全局单桶,多会话串行共用同一浏览器;` +
+            `3) 错峰使用 —— 先让对方会话 browser_close 释放目录后再启动`,
+        ) as Error & { code: string; occupiedBy: string; userDataDir: string };
+        err.code = "userDataDirOccupied";
+        err.occupiedBy = stillOwner;
+        err.userDataDir = userDataDirAbs;
+        throw err;
+      }
     }
   }
   const base: LaunchCandidate = { headless: resolved.headless ?? false };
+  // 跨进程 SingletonLock 残留自愈(路线 A,决策点 D2/D3/D9):进程内占用登记查不到
+  // 的「游离 Chromium 持锁」在这里兜底 —— 无锁/stale 锁直接放行(一次 readlink 的
+  // 代价);锁被存活进程持有时还需同时满足「归属验证(精确 --user-data-dir=<本目录>
+  // token + Chromium 家族)」与「确属孤儿(D9:父进程已消失)」才 TERM→KILL 回收 ——
+  // 另一个仍在运行的 DSH/MCP 实例正在用的浏览器不是孤儿,杀了会让对端任务中途失败;
+  // 任一条件不满足 → code=singletonLockOccupied 结构化错误,绝不盲杀。
+  if (userDataDirAbs !== "") {
+    // 本 ns 名下该目录若仍有活句柄(替换式重启:profile 回切/崩溃自愈),先按
+    // 冷启语义关掉它 —— 否则回收只能靠杀信号,内存里会留下指向死进程的僵尸句柄。
+    if (state.browser !== null || state.context !== null) {
+      debugLog(`替换式重启:先关闭本 profile 旧浏览器句柄 ${userDataDirAbs}`);
+      await closeProfileState(state).catch(() => {});
+    }
+    // 本 ns 的其他 profile 若认领同一目录(显式配同一 userDataDir / 切换后残留),
+    // 其句柄会在下面 reclaim 杀掉子进程后变僵尸 —— 先按冷启语义关掉再回收。
+    for (const [profile, ps] of [...nsOf().profiles.entries()]) {
+      if (profile === name || ps.launchedUserDataDir !== userDataDirAbs) continue;
+      if (ps.browser === null && ps.context === null) continue;
+      debugLog(`同目录互斥:先关闭本会话 profile "${profile}" 的旧浏览器 ${userDataDirAbs}`);
+      await closeProfileState(ps).catch(() => {});
+      nsOf().profiles.delete(profile);
+    }
+    releaseUnclaimedUserDataDirs(nsOf());
+    const reclaimed = await reclaimStaleSingleton(userDataDirAbs);
+    if (reclaimed.action === "reclaimed-term" || reclaimed.action === "reclaimed-kill") {
+      debugLog(`SingletonLock 残留回收:${reclaimed.action} PID ${reclaimed.pid} · ${userDataDirAbs}`);
+    }
+  }
   // 在候选重试循环之外解析:配置形状非法应直接报配置错误,
   // 不能被 catch 吞进「启动失败」里逐候选重试
   const viewportOption = viewportOptionOf(resolved);
@@ -506,6 +520,13 @@ export async function launchProfile(name: string, config: BrowserConfig): Promis
         state.browser = null;
         state.context = context;
         state.persistent = true;
+        // 断连自愈:上下文/浏览器被外部关闭(崩溃、被系统或其他进程杀掉)时把状态置空,
+        // 否则「browser===null && context===null」的重启门永不触发,该 profile 会永久
+        // 卡在 activeTabClosed;同时避免 liveBrowserSlots 继续把它算作在世而占名额。
+        context.on("close", () => {
+          if (state.context !== context) return; // 已被替换/正常关闭路径已先置空
+          resetProfileStateHandles(state);
+        });
         state.channel = options.channel ?? options.executablePath ?? "bundled";
         // 启动成功后登记目录占用(跨 ns 冲突检测数据源;closeNamespace 时释放)
         if (userDataDirAbs !== "") userDataDirOwnersOf().set(userDataDirAbs, nsKey);
@@ -516,6 +537,10 @@ export async function launchProfile(name: string, config: BrowserConfig): Promis
       state.browser = browser;
       state.context = null;
       state.persistent = false;
+      browser.on("disconnected", () => {
+        if (state.browser !== browser) return; // 同上:仅处理"当前句柄"的意外断开
+        resetProfileStateHandles(state);
+      });
       state.channel = options.channel ?? options.executablePath ?? "bundled";
       state.launchedUserDataDir = undefined; // 非持久化启动清除旧认领
       return;
@@ -524,6 +549,22 @@ export async function launchProfile(name: string, config: BrowserConfig): Promis
       const message = error instanceof Error ? error.message : String(error);
       // 只取首行:Playwright 报错附带大段 Call log,首行已是根因
       failures.push(`${label}: ${message.split("\n")[0]}`);
+    }
+  }
+  // 启动冲突兜底(路线 A/TASK-040):候选失败含 ProcessSingleton/"has been closed"
+  // 且锁此刻仍被存活进程占用(启动窗口内被抢占/回收后又被抢)→ 改抛结构化错误,
+  // 首行即含 PID 与 kill 命令 —— 不让首因淹没在聚合错误里,避免 agent 面对
+  // "could not launch..." 玄学报错直接回退仓库 Playwright。
+  if (userDataDirAbs !== "" && /ProcessSingleton|has been closed/i.test(failures.join("\n"))) {
+    const lock = probeSingletonLock(userDataDirAbs);
+    if (lock.state === "held") {
+      debugLog(`启动候选全败且锁仍被占用:改抛结构化错误 PID ${lock.pid} · ${userDataDirAbs}`);
+      throw singletonLockOccupiedError({
+        pid: lock.pid, // 判别联合:held 时 pid 必填
+        lockPath: lock.lockPath,
+        userDataDir: userDataDirAbs,
+        code: "owned", // 启动窗口内锁仍被占用:按「被其他存活进程使用中」给建议(不附 kill)
+      });
     }
   }
   throw new Error(
@@ -691,6 +732,45 @@ export async function tabList() {
   return tabs;
 }
 
+/** 清空一个 profile 状态的句柄与标签表(不断言 close,供断连自愈与关闭路径共用)。
+ * 不改 launchedUserDataDir:目录认领的释放由 releaseUnclaimedUserDataDirs 统一判定。 */
+function resetProfileStateHandles(state: ProfileState): void {
+  state.browser = null;
+  state.context = null;
+  state.pages = new Map();
+  state.tabMeta?.clear();
+  state.activeId = null;
+  state.counter = 0;
+}
+
+/** 释放本 ns 名下、且已无在世浏览器认领的 userDataDir 占用。 */
+function releaseUnclaimedUserDataDirs(ns: Namespace): void {
+  for (const [dir, owner] of userDataDirOwnersOf()) {
+    if (owner !== ns.key) continue;
+    const claimed = [...ns.profiles.values()].some(
+      (ps) => ps.launchedUserDataDir === dir && (ps.browser !== null || ps.context !== null),
+    );
+    if (!claimed) userDataDirOwnersOf().delete(dir);
+  }
+}
+
+/** 关闭单个 profile 的浏览器/上下文并清空其标签状态(幂等)。
+ * closeNamespace(整 ns 回收)与 launchProfile(同 ns 替换式重启)共用,
+ * 避免两处各写一份「先置空字段再 close」的时序代码。 */
+async function closeProfileState(state: ProfileState): Promise<void> {
+  const { browser, context } = state;
+  resetProfileStateHandles(state);
+  try {
+    if (context !== null) {
+      await context.close();
+    } else if (browser !== null) {
+      await browser.close();
+    }
+  } catch {
+    /* already closed */
+  }
+}
+
 /** 关闭一个命名空间的全部浏览器与状态(不摘除注册表条目,保留 ns 元数据供冷启)。
  *
  * 并发护栏:Reaper/容量闸在调用前检查「无在途调用」,但 close 过程有多次 await,
@@ -703,22 +783,7 @@ export async function closeNamespace(ns: Namespace, opts: { force?: boolean } = 
   ns.namedContexts.clear();
   for (const state of [...ns.profiles.values()]) {
     if (opts.force !== true && ns.collaboration.toolInFlight > 0) return; // 中止:留给下一轮
-    const { browser, context } = state;
-    state.browser = null;
-    state.context = null;
-    state.pages = new Map();
-    state.tabMeta?.clear();
-    state.activeId = null;
-    state.counter = 0;
-    try {
-      if (context !== null) {
-        await context.close();
-      } else if (browser !== null) {
-        await browser.close();
-      }
-    } catch {
-      /* already closed */
-    }
+    await closeProfileState(state);
   }
   // 最后一段 await 窗口的复查;以下收尾全程同步(事件循环原子,无再穿插)
   if (opts.force !== true && ns.collaboration.toolInFlight > 0) return;
@@ -727,13 +792,7 @@ export async function closeNamespace(ns: Namespace, opts: { force?: boolean } = 
     if (state.browser === null && state.context === null) ns.profiles.delete(name);
   }
   // 释放本 ns 名下、且无在世浏览器认领的 userDataDir 占用
-  for (const [dir, owner] of userDataDirOwnersOf()) {
-    if (owner !== ns.key) continue;
-    const claimed = [...ns.profiles.values()].some(
-      (ps) => ps.launchedUserDataDir === dir && (ps.browser !== null || ps.context !== null),
-    );
-    if (!claimed) userDataDirOwnersOf().delete(dir);
-  }
+  releaseUnclaimedUserDataDirs(ns);
 }
 
 /** 关闭当前命名空间(browser_close 语义:只影响调用方会话;force = 自身关闭
@@ -772,10 +831,30 @@ export function setLastFormFields(fields: FormField[]): void {
   nsOf().lastFormFields = fields;
 }
 
-/** 切换当前命名空间的当前 profile(多会话时只影响调用方会话)。 */
-export function setCurrentProfile(name: string): void {
+/**
+ * 切换当前命名空间的当前 profile(多会话时只影响调用方会话)。
+ *
+ * 切换前先按冷启语义关闭**旧 profile 的活浏览器**:
+ * 1) 不关会留下"看不见的浏览器"继续占着它的 userDataDir —— 别的会话等这个目录时,
+ *    5 分钟宽限后会驱逐"整个 ns",把当前正在用的新 profile 浏览器一起关掉;
+ * 2) autoProfile 会话的旧目录只能等到 Reaper(30 分钟)才释放。
+ * 置 profilePinned:显式 browser_profile use 永远赢过 defaultProfile/autoProfile
+ * 自动绑定(applyProfileBinding 对 pinned 会话不再改写)。
+ */
+export async function setCurrentProfile(name: string): Promise<void> {
   const ns = nsOf();
+  const previous = ns.currentProfile;
+  if (previous !== name) {
+    const oldState = ns.profiles.get(previous);
+    if (oldState !== undefined && (oldState.browser !== null || oldState.context !== null)) {
+      debugLog(`profile 切换:关闭 "${previous}" 的旧浏览器(避免遗留活会话占目录)`);
+      await closeProfileState(oldState).catch(() => {});
+      ns.profiles.delete(previous); // 冷启语义:与 closeNamespace 一致,状态随之摘除
+      releaseUnclaimedUserDataDirs(ns);
+    }
+  }
   ns.currentProfile = name;
+  ns.profilePinned = true;
   // profile 切换与标签变化同口径:重算全局焦点(panelFocus),不旁路直推本 ns
   const state = stateOf();
   syncScreencast(state);

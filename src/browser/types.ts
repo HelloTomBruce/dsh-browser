@@ -21,6 +21,18 @@ export interface BrowserConfig {
    */
   viewport?: "window" | { width: number; height: number };
   profiles?: Record<string, Partial<BrowserConfig>>;
+  /**
+   * 实例级 profile 绑定(路线 B1):进程/实例启动后所有未显式 `browser_profile use`
+   * 的会话落在该 profile;跨进程并行(DSH 与独立 MCP)给各进程配不同值即可
+   * 各用各的 userDataDir。env:DSH_BROWSER_DEFAULT_PROFILE(平铺键,自动生效)。
+   */
+  defaultProfile?: string;
+  /**
+   * 会话级自动隔离(路线 B2,opt-in):scope=session 下每个会话派生独立 profile
+   * (`session-<完整会话 key 净化>`)与 userDataDir(显式 profiles 配置优先),占用问题整类消失;
+   * 代价是登录态按会话隔离(每会话各自登录)。scope=shared 时忽略。
+   */
+  autoProfile?: boolean;
   screenshotDir?: string;
   downloadDir?: string;
   /** 截图/下载/上传的落盘基准目录(默认探测会话 cwd;显式指定后优先)。 */

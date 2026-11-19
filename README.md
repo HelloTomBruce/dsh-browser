@@ -348,13 +348,76 @@ v0.12 起默认 `scope: session`:同一 DSH 宿主进程内的多个会话(多�
 
 - `maxBrowsers`(默认 4):并发浏览器实例上限。新启动超限时自动驱逐「最久空闲且无人工挂起、无在途调用」的会话浏览器;全部不可驱逐时报结构化错误并列出各会话占用明细(标签数/idle/挂起状态)与出路。
 - `idleTtlMs`(默认 30 分钟,0 = 不回收):空闲会话的浏览器 60s 周期自动回收,保留会话元数据,下次调用冷启;有人工等待(登录等待/审批/点选/人工接管)挂起的会话永不回收,挂起期间不累积空闲。
-- 同 `userDataDir` 跨会话并发:第二个会话启动同一持久化目录会得到结构化错误(而非 Chromium 单例锁的玄学失败),错误内含三条出路——为并发会话配置独立的 `profiles.userDataDir`、设 `scope: "shared"` 串行共用、或让对方会话 `browser_close` 释放。
+- 同 `userDataDir` 跨会话并发:第二个会话启动同一持久化目录时**先自愈再报错**——空闲超 5 分钟(不超过 `idleTtlMs`)且无人工挂起/无在途调用的占用方会被自动驱逐(冷启语义,登录态保留);占用方受保护(挂起中/在途/idle 未达宽限)时给出结构化错误(`code=userDataDirOccupied`,含占用方会话短 id 与三条出路)。宽限刻意取 5 分钟而非 60s:agent 两次工具调用之间的思考常超过 1 分钟,过短的宽限会把对端仍在任务中的标签页驱逐掉。
+- 跨进程 SingletonLock 残留自愈:持锁进程**同时满足**「命令行归属正确(精确 `--user-data-dir=<本目录>` token + Chromium 家族)」与「确属游离进程(父进程已消失)」才 SIGTERM→SIGKILL 回收并继续启动;另一个仍在运行的 DSH/MCP 实例正在用的浏览器不是孤儿,**不会被杀**,而是抛 `code=singletonLockOccupied` 结构化错误(含 PID 与 `reasonCode`);**只有**「归属正确 + 确属孤儿 + 回收超时」这一档才附 `kill` 命令,其余档位明确写「请勿 kill」并给出配独立目录等出路。
 
 **人机协作单槽**:实时画面面板同一时刻只服务一个「等待人工」的会话;第二个会话发起登录等待/审批/点选教学/人工接管时立即得到结构化错误(含占用方会话短 id),不会互相吞掉对方的挂起状态。面板实时画面跟随最近活跃会话,缩略图与大图都叠加 `session:<id8>` 角标,`browser_doctor` 的 `namespaces` 区块可回答「现在有几个会话占着浏览器、各在什么页面」。
 
 **MCP HTTP 部署建议**:Streamable HTTP 单进程多客户端部署依赖默认 `scope: session` 即可按客户端分桶;若显式设 `DSH_BROWSER_SCOPE=shared`,多客户端并发行为与 0.11 相同(会串台)。stdio 单客户端无需任何配置。跨进程并行(DSH 与独立 MCP、多个 MCP 进程)仍遵循上节指引:各自独立的 `userDataDir` / 截图目录。
 
-**环境变量(MCP 入口,零代码生效)**:`DSH_BROWSER_SCOPE` / `DSH_BROWSER_MAX_BROWSERS` / `DSH_BROWSER_IDLE_TTL_MS` 按 schema 类型自动解析(camelCase 映射已验证);`scope` / `maxBrowsers` / `idleTtlMs` 三键均为 volatile 配置,DSH 面板即时改动同样即时生效,不触发浏览器冷启。
+**环境变量(MCP 入口,零代码生效)**:`DSH_BROWSER_SCOPE` / `DSH_BROWSER_MAX_BROWSERS` / `DSH_BROWSER_IDLE_TTL_MS` / `DSH_BROWSER_DEFAULT_PROFILE` / `DSH_BROWSER_AUTO_PROFILE` 按 schema 类型自动解析(camelCase 映射已验证)。
+
+生效方式分三档(别混):
+
+| 字段 | 生效方式 |
+|---|---|
+| `scope` / `maxBrowsers` / `idleTtlMs` | volatile:面板或配置改动**即时生效**,不惊扰浏览器 |
+| `defaultProfile` / `autoProfile` | volatile,但属「绑定键」:改动会**关闭现有浏览器**,下次工具调用按新绑定冷启(否则同一会话会留下看不见的第二只浏览器,并继续占着旧 userDataDir) |
+| `userDataDir` / `profiles` / `channel` / `headless` / `viewport` | 同为绑定键,同样关闭后冷启;MCP 入口需重启进程 |
+
+## 多账号与多会话并行实操(选型)
+
+并发使用浏览器时,按下面的决策树选路线(**两条路线互补:自愈是忘了配的兜底,隔离是主动分开的正道**):
+
+```
+并发使用浏览器吗?
+├─ 否 → 什么都不用配(现状即可)
+├─ 是,且需要共享登录态(同一批网站的登录态跨会话用)
+│    → 维持 default profile;占用问题由自愈兜底(空闲占用方 5 分钟宽限自动驱逐)
+├─ 是,多会话/多队友并行,不需要共享登录态
+│    → autoProfile: true(每会话自动独立 userDataDir,零心智)
+├─ 是,固定几种身份(work/personal…)要在同一会话里切换
+│    → profiles 配多套 userDataDir + 会话内 browser_profile use;跨进程加 defaultProfile
+└─ DSH 与独立 MCP / 多个 MCP 进程并行
+     → 各进程 DSH_BROWSER_DEFAULT_PROFILE=<不同名>(或各自独立 userDataDir)
+```
+
+**路线一 autoProfile(会话级自动隔离,opt-in)**:
+
+```yaml
+browser:
+  autoProfile: true   # scope=session 下每个会话自动派生独立 profile 与 userDataDir
+```
+
+- 派生规则:profile 名 `session-<完整会话key>`,目录 `~/.dsh-browser/auto/<会话key>`;显式 `profiles["session-…"]` 配置优先于派生。
+- 会话 resume(同 SessionId)沿用同一目录,登录态跨重启保留;`browser_profile use` 显式切换后(pinned)自动绑定不再改写。
+- **代价**:登录态按会话隔离(每会话首次使用需各自登录);`maxBrowsers`(默认 4)变成「最多 4 个并发会话浏览器」,空闲会话仍会被容量闸/Reaper 驱逐回收、冷启恢复。
+- 目录治理:不自动删除(防误删登录态);`browser_doctor` 开启 autoProfile 后会列出 auto 目录清单与占用状态。
+- `scope: "shared"` 时 autoProfile 被忽略(单桶语义不变)。
+
+**路线二 profiles + defaultProfile(固定多身份)**:
+
+```yaml
+browser:
+  profiles:
+    work:
+      userDataDir: ~/.dsh-browser/profiles/work
+    personal:
+      userDataDir: ~/.dsh-browser/profiles/personal
+      headless: true
+  defaultProfile: work   # 本实例(进程)的会话默认落在 work
+```
+
+- 会话内切换:`browser_profile { action: "use", name: "personal" }`(后续工具调用作用于该 profile)。
+- **派生规则(决策点 D6)**:非 default 的 profile 未显式配 `userDataDir` 时,自动派生 `~/.dsh-browser/profiles/<name>` 独立目录——不再静默继承全局目录(那会名隔离、目录相同、照样单例锁互踢)。
+- MCP env(平铺键,嵌套的 profiles 不支持 env,走 JSON 配置键):`DSH_BROWSER_DEFAULT_PROFILE=work` 让整个 MCP 进程绑定 work profile。
+
+**坑位清单**:
+
+- 每个 profile(userDataDir)是独立登录态,首次使用要分别登录一次。
+- `browser_context`(命名隔离上下文)是临时并行隔离(不持久化);持久模式(userDataDir)下不支持,多账号请用 profiles。
+- 跨进程并行时除 userDataDir 外,截图/下载目录也要各自独立(`DSH_BROWSER_SCREENSHOT_DIR` 等),否则文件交错。
+- doctor 出现 `profile-sharing` 提示(≥2 个会话共享同一 profile)即是在提醒:并发将互相阻塞,按上面决策树选路线。
 
 ## 开发
 

@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   closeBrowser,
   closeNamespace,
+  setCurrentProfile,
   getProfileState,
   launchProfile,
   clearPendingConfirm,
@@ -36,18 +37,32 @@ import {
 } from "../src/browser/session/reaper.js";
 import type { BrowserConfig } from "../src/browser/types.js";
 
-vi.mock("playwright-core", () => ({
-  chromium: {
-    launchPersistentContext: async () => ({
-      pages: () => [],
-      close: async () => {},
-    }),
-    launch: async () => ({
-      close: async () => {},
-      newPage: async () => ({}),
-    }),
-  },
-}));
+/** mock 的 context 带真实事件表:可 __emit("close") 模拟浏览器崩溃(断连自愈测试)。 */
+const mockCtl = vi.hoisted(() => ({ lastContext: null as any }));
+
+vi.mock("playwright-core", () => {
+  const makeEmitter = (extra: Record<string, any>) => {
+    const listeners: Record<string, ((...a: any[]) => void)[]> = {};
+    return Object.assign(extra, {
+      on: (ev: string, fn: (...a: any[]) => void) => {
+        (listeners[ev] ??= []).push(fn);
+      },
+      __emit: (ev: string) => {
+        for (const fn of listeners[ev] ?? []) fn();
+      },
+    });
+  };
+  return {
+    chromium: {
+      launchPersistentContext: async () => {
+        const ctx = makeEmitter({ pages: () => [], close: async () => {} });
+        mockCtl.lastContext = ctx;
+        return ctx;
+      },
+      launch: async () => makeEmitter({ close: async () => {}, newPage: async () => ({}) }),
+    },
+  };
+});
 
 const NS_1 = "lc-sess-11111111";
 const NS_2 = "lc-sess-22222222";
@@ -58,8 +73,8 @@ const DIR_2 = "/tmp/dsh-lifecycle-test-dir-2";
 const persistent = (userDataDir: string): BrowserConfig =>
   ({ headless: true, userDataDir }) as BrowserConfig;
 
-const fakeBrowser = () => ({ close: async () => {} }) as any;
-const fakeContext = () => ({ close: async () => {}, pages: () => [] }) as any;
+const fakeBrowser = () => ({ close: async () => {}, on: () => {} }) as any;
+const fakeContext = () => ({ close: async () => {}, pages: () => [], on: () => {} }) as any;
 
 /** 测试隔离:清空占用登记、摘除非 shared 命名空间、停 Reaper、还原真实定时器。 */
 afterEach(() => {
@@ -136,6 +151,75 @@ describe("userDataDir 跨 ns 占用检测", () => {
     );
     expect(err).toBeInstanceOf(Error);
     expect(err.code).toBe("userDataDirOccupied");
+  });
+});
+
+describe("userDataDir 占用自愈驱逐(决策点 D1/D5:5 分钟宽限)", () => {
+  it("占用方 idle ≥ 60s 且无挂起/在途 → 自动驱逐,启动方接管目录", async () => {
+    await runInNs(NS_1, () => launchProfile("default", persistent(DIR_1)));
+    nsOf(NS_1).lastTouchAt = Date.now() - 6 * 60_000; // idle 6min ≥ 5min 宽限
+    await expect(
+      runInNs(NS_2, () => launchProfile("default", persistent(DIR_1))),
+    ).resolves.toBeUndefined();
+    expect(nsOf(NS_1).profiles.size).toBe(0); // 占用方浏览器被关(冷启语义)
+    expect(userDataDirOwnersOf().get(DIR_1)).toBe(NS_2); // 所有权转移给启动方
+    expect(nsOf(NS_2).profiles.get("default")?.context).not.toBeNull();
+  });
+
+  it("idle 在宽限期内(< 5min)→ 不驱逐,维持结构化错误(刚用完/仍在思考的会话保护)", async () => {
+    await runInNs(NS_1, () => launchProfile("default", persistent(DIR_1)));
+    nsOf(NS_1).lastTouchAt = Date.now() - 60_000; // 1min:过去的 60s 值现在属保护范围
+    const err = await runInNs(NS_2, () =>
+      launchProfile("default", persistent(DIR_1)).then(
+        () => null,
+        (e) => e,
+      ),
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect(err.code).toBe("userDataDirOccupied");
+    expect(err.occupiedBy).toBe(NS_1);
+    expect(nsOf(NS_1).profiles.get("default")?.context).not.toBeNull(); // 未被驱逐
+  });
+
+  it("占用方人工挂起(即使 idle 已超宽限)→ 不驱逐,结构化错误不变", async () => {
+    // 必须 await launchProfile:浮动 promise 会在 runInNs 的 ALS 作用域外续跑,
+    // 把状态/占用登记写进 shared 桶,污染后续用例
+    await runInNs(NS_1, async () => {
+      await launchProfile("default", persistent(DIR_1));
+      setPendingLoginWait({ id: "lw-evict", instruction: "x", startedAt: Date.now() - 10 * 60_000 });
+    });
+    nsOf(NS_1).lastTouchAt = Date.now() - 10 * 60_000; // idle 口径 = 挂起开始时间起算 10min ≥ 宽限
+    const err = await runInNs(NS_2, () =>
+      launchProfile("default", persistent(DIR_1)).then(
+        () => null,
+        (e) => e,
+      ),
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect(err.code).toBe("userDataDirOccupied");
+    expect(userDataDirOwnersOf().get(DIR_1)).toBe(NS_1); // 占用保留
+    expect(nsOf(NS_1).profiles.get("default")?.context).not.toBeNull();
+    runInNs(NS_1, () => clearPendingLoginWait());
+  });
+
+  it("占用方在途调用(即使 idle 已超宽限)→ 不驱逐,结构化错误不变", async () => {
+    // 同上:必须 await,防止浮动 promise 泄漏到 shared 桶
+    await runInNs(NS_1, async () => {
+      await launchProfile("default", persistent(DIR_1));
+      noteToolStart(); // 模拟长时 eval/wait 在途
+    });
+    nsOf(NS_1).lastTouchAt = Date.now() - 10 * 60_000;
+    const err = await runInNs(NS_2, () =>
+      launchProfile("default", persistent(DIR_1)).then(
+        () => null,
+        (e) => e,
+      ),
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect(err.code).toBe("userDataDirOccupied");
+    expect(userDataDirOwnersOf().get(DIR_1)).toBe(NS_1);
+    expect(nsOf(NS_1).profiles.get("default")?.context).not.toBeNull();
+    runInNs(NS_1, () => noteToolEnd());
   });
 });
 
@@ -318,5 +402,42 @@ describe("Reaper 定时器(fake timers,显式持 key 不走 ALS)", () => {
       stopReaper();
       vi.useRealTimers();
     }
+  });
+});
+
+describe("断连自愈与 profile 切换(subagent 复核第 2/3 条)", () => {
+  it("context 被外部关闭 → 状态置空,重启门恢复(不再永久 activeTabClosed)", async () => {
+    await runInNs(NS_1, () => launchProfile("default", persistent(DIR_1)));
+    const state = nsOf(NS_1).profiles.get("default");
+    expect(state?.context).not.toBeNull();
+    // 模拟浏览器崩溃:发射 context 的 close 事件(生产者已挂断连自愈监听)
+    const fire = mockCtl.lastContext?.__emit;
+    expect(typeof fire).toBe("function");
+    fire("close");
+    expect(state?.context).toBeNull();
+    expect(state?.browser).toBeNull();
+  });
+
+  it("profile 切换关闭旧 profile 的活浏览器并释放其目录占用", async () => {
+    await runInNs(NS_1, async () => {
+      await setCurrentProfile("work"); // 先切到 work(真实流程:launch 的是当前 profile)
+      await launchProfile("work", persistent(DIR_1));
+      await setCurrentProfile("personal");
+    });
+    const profiles = nsOf(NS_1).profiles;
+    expect(profiles.has("work")).toBe(false); // 旧 profile 状态按冷启语义摘除
+    expect(userDataDirOwnersOf().has(DIR_1)).toBe(false); // 目录占用已释放
+    expect(nsOf(NS_1).currentProfile).toBe("personal");
+    expect(nsOf(NS_1).profilePinned).toBe(true);
+  });
+
+  it("切走再切回:bound 名仍可选(pinned 不被绑定覆盖)", async () => {
+    await runInNs(NS_1, async () => {
+      await setCurrentProfile("work");
+      await launchProfile("work", persistent(DIR_1));
+      await setCurrentProfile("personal");
+      await setCurrentProfile("work"); // 切回
+    });
+    expect(nsOf(NS_1).currentProfile).toBe("work");
   });
 });

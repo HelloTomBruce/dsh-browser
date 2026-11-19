@@ -1,11 +1,14 @@
 // dsh-browser · 浏览器工具 — 环境自检与诊断探针
-import { accessSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, readlinkSync, statSync, writeFileSync, unlinkSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, statSync, writeFileSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve, isAbsolute } from "node:path";
-import { hostname } from "node:os";
+import { hostname, homedir } from "node:os";
 import type { ToolRunContext } from "../../lib/types.js";
 import type { BrowserConfig } from "../types.js";
 import { currentProfileOf, loadPlaywright, activePage, getPage, stateOf, profileStatesOf, namespacesOf, pendingHumanWaitKindOf } from "../session.js";
-import { nsIdleMs, shortNs, type Namespace, type NsKey } from "../session/namespace.js";
+import { nsIdleMs, shortNs, userDataDirOwnersOf, type Namespace, type NsKey } from "../session/namespace.js";
+import { probeSingletonLock } from "../session/singleton.js";
+import { effectiveUserDataDir } from "../session/profile.js";
+import { dirEvictGraceMs } from "../session/eviction.js";
 import { workspaceBaseDir } from "../../lib/tools.js";
 
 /** 一项诊断结果(ok=false 时附 advice 修复建议)。导出供测试。 */
@@ -70,62 +73,67 @@ export function checkExecutable(path: string): DoctorCheck {
  * (macOS/Linux 为指向 `<hostname>-<PID>` 的符号链接;Windows 为纯数字内容的 `lockfile`)。
  * 若锁指向的进程仍存活,新的 launchPersistentContext 会立即退出,表现为
  * "Target page, context or browser has been closed" —— 二进制/目录权限等静态检查
- * 发现不了这个问题,故单独探活。导出供测试。
+ * 发现不了这个问题,故单独探活。探活逻辑与 launch 前自愈共用
+ * session/singleton.ts(reclaimStaleSingleton),此处只做诊断不自愈。导出供测试。
  */
 export function checkSingletonLock(userDataDir: string): DoctorCheck {
   const name = "singleton-lock";
-  const lockPath = join(userDataDir, "SingletonLock");
-  const lockFile = join(userDataDir, "lockfile");
-  let raw: string | null = null;
-  try {
-    raw = readlinkSync(lockPath); // 悬空符号链接也能读到目标
-  } catch {
-    if (existsSync(lockPath)) {
-      try {
-        raw = readFileSync(lockPath, "utf8").trim();
-      } catch {
-        /* 读不了按无锁处理 */
-      }
-    }
-  }
-  if (raw === null && existsSync(lockFile)) {
-    try {
-      raw = readFileSync(lockFile, "utf8").trim();
-    } catch {
-      /* ignore */
-    }
-  }
-  if (raw === null || raw === "") {
+  const lock = probeSingletonLock(userDataDir);
+  if (lock.state === "no-lock") {
     return { name, ok: true, detail: "无 Singleton 锁(无残留实例占用此 profile)" };
   }
-
-  // 目标格式:<hostname>-<PID> 或纯数字 PID
-  const m = /^(.*)-(\d+)$/.exec(raw);
-  const pid = m ? Number(m[2]) : /^\d+$/.test(raw) ? Number(raw) : NaN;
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return { name, ok: true, detail: `SingletonLock 目标无法解析("${raw}"),按 stale lock 处理` };
+  if (lock.state === "stale") {
+    return lock.pid === undefined
+      ? { name, ok: true, detail: "SingletonLock 目标无法解析,按 stale lock 处理" }
+      : {
+          name,
+          ok: true,
+          detail: `stale lock(锁指向 PID ${lock.pid},持有进程已不存在,下次启动 Chromium 会自动接管)`,
+        };
   }
-
-  let alive: boolean;
-  try {
-    process.kill(pid, 0);
-    alive = true;
-  } catch (e) {
-    alive = (e as NodeJS.ErrnoException)?.code === "EPERM"; // 进程存在但无权发信号,仍视为存活
-  }
-  if (!alive) {
-    return {
-      name,
-      ok: true,
-      detail: `stale lock(锁指向 PID ${pid},持有进程已不存在,下次启动 Chromium 会自动接管)`,
-    };
-  }
-  const remoteHost = m?.[1] && m[1] !== hostname() ? ` · 主机 ${m[1]}` : "";
+  const remoteHost = lock.host && lock.host !== hostname() ? ` · 主机 ${lock.host}` : "";
   return {
     name,
     ok: false,
-    detail: `Singleton 锁被存活进程占用:PID ${pid}${remoteHost} · ${lockPath}`,
-    advice: `这是 launchPersistentContext 启动即报 "Target page, context or browser has been closed" 的常见根因:确认 PID ${pid} 非主力浏览器后 kill -TERM ${pid} 释放锁(profile 数据保留);或改用其他 userDataDir`,
+    detail: `Singleton 锁被存活进程占用:PID ${lock.pid}${remoteHost} · ${lock.lockPath}`,
+    advice:
+      `这是 launchPersistentContext 启动即报 "Target page, context or browser has been closed" 的常见根因:` +
+      `若该进程是 dsh-browser 启动的残留浏览器(命令行含 --user-data-dir=<本目录>),下次启动将自动回收;` +
+      `否则确认 PID ${lock.pid} 非主力浏览器后 kill -TERM ${lock.pid} 释放锁(profile 数据保留);或改用其他 userDataDir`,
+  };
+}
+
+/**
+ * autoProfile 会话目录清单(路线 B2,决策点 D8:目录不自动删除,登录态保留):
+ * 列出 auto 根目录下的会话目录并标注占用状态(userDataDirOwners 登记面)。
+ * 根目录不存在 = 还没有会话产生过 auto 目录,信息性通过。导出供测试。
+ */
+export function checkAutoProfiles(autoRoot: string): DoctorCheck {
+  const name = "auto-profiles";
+  let entries: string[] = [];
+  try {
+    entries = readdirSync(autoRoot)
+      .filter((e) => {
+        try {
+          return statSync(join(autoRoot, e)).isDirectory();
+        } catch {
+          return false;
+        }
+      })
+      .sort();
+  } catch {
+    return { name, ok: true, detail: `无 auto 会话目录(${autoRoot};开启 autoProfile 且会话触碰浏览器后生成)` };
+  }
+  const owners = userDataDirOwnersOf();
+  const lines = entries.map((e) => {
+    const abs = join(autoRoot, e);
+    const owner = owners.get(abs);
+    return `${e}${owner !== undefined ? `(占用中:会话 ${shortNs(owner)})` : "(空闲)"}`;
+  });
+  return {
+    name,
+    ok: true,
+    detail: `${entries.length} 个 auto 会话目录(${autoRoot}) — ${lines.join("; ")}`,
   };
 }
 
@@ -213,6 +221,11 @@ export async function doctorTool(config: BrowserConfig, _args: Record<string, an
     checks.push({ name: "userDataDir", ok: true, detail: "未配置(登录态随会话,DSH 重启后失效)" });
   }
 
+  // 2.5) autoProfile 会话目录清单(路线 B2;未开启时跳过,信息性恒 ok)
+  if (config.autoProfile === true) {
+    checks.push(checkAutoProfiles(join(homedir(), ".dsh-browser", "auto")));
+  }
+
   // 3) 工作区基准目录 + 截图/下载/基线目录
   const baseDir = workspaceBaseDir(config, exec);
   const baseWritable = checkWritableDir(baseDir);
@@ -264,6 +277,31 @@ export async function doctorTool(config: BrowserConfig, _args: Record<string, an
             )
             .join("; ")}`,
   });
+
+  // 5.5) 共享 userDataDir 预警(路线 B3):按**解析后的真实目录**聚合 ——
+  // 名字不同但显式配了同一目录的 profile 同样会 SingletonLock 互踢,只比名字会漏报。
+  // 非持久化 profile(无目录)不会冲突,跳过。信息性提示(ok=true,不进失败统计)。
+  const sharing = new Map<string, string[]>();
+  for (const n of namespaces) {
+    const dir = effectiveUserDataDir(n.currentProfile, config);
+    if (dir === undefined || dir === "") continue; // 非持久化:临时目录,无冲突
+    const list = sharing.get(dir) ?? [];
+    list.push(n.short);
+    sharing.set(dir, list);
+  }
+  for (const [dir, shorts] of sharing) {
+    if (shorts.length < 2) continue;
+    checks.push({
+      name: "profile-sharing",
+      ok: true,
+      detail:
+        `${shorts.length} 个会话共享 userDataDir ${dir}(并发启动互相阻塞;` +
+        `空闲超 ${Math.round(dirEvictGraceMs(config) / 60_000)} 分钟的占用方会被启动自愈自动驱逐)。` +
+        `出路:多会话并行不共享登录态 → autoProfile:true;` +
+        `固定多身份 → profiles + defaultProfile;跨进程 → DSH_BROWSER_DEFAULT_PROFILE(见 README「多账号与多会话并行实操」)`,
+    });
+    break; // 一次提示即可
+  }
 
   // 6) 面板 API 可达性(探针由 index.ts 注入;无 webServer 的进程跳过)
   const basePath = config.basePath ?? "/browser";

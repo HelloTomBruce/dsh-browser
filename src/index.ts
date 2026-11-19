@@ -58,6 +58,22 @@ function liveConfig(raw: Record<string, any>): Record<string, any> {
   return live;
 }
 
+/**
+ * 改动后必须关闭旧浏览器的 launch 期配置键:profile 绑定键在内 ——
+ * 否则 applyProfileBinding 只换指针,同一 ns 会留下看不见的第二只浏览器。
+ * 导出供回归测试锁定成员(漏加键是静默资源泄漏,不会报错)。
+ */
+export const LAUNCH_CONFIG_KEYS = new Set([
+  "channel",
+  "executablePath",
+  "headless",
+  "userDataDir",
+  "viewport",
+  "profiles",
+  "defaultProfile",
+  "autoProfile",
+]);
+
 export function apply(ctx: ReefContext, rawConfig: Record<string, any>) {
   // live 持有 volatile getter;resolveConfig 展开求值做启动期校验,装回
   // getter 后运行期读取始终是最新值。
@@ -173,7 +189,7 @@ export function apply(ctx: ReefContext, rawConfig: Record<string, any>) {
   //    launch 期参数改动后,关闭当前浏览器会话,下次工具调用按新配置冷启;
   //    timeoutMs/confirmMode/截图保留等按调用点读取的字段天然即时生效,
   //    不惊扰进行中的会话。
-  const LAUNCH_CONFIG_KEYS = new Set(["channel", "executablePath", "headless", "userDataDir", "viewport", "profiles"]);
+
   if (typeof ctx.on === "function") {
     ctx.on("loader/volatile-update", (paths) => {
       const changed = Array.isArray(paths) ? paths : [];

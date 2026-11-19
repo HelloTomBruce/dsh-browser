@@ -5,7 +5,9 @@ import {
   currentProfileOf, setCurrentProfile, profileStatesOf, launchProfile,
   namedContextsOf, registerTabPage, newPage, pageIdentity,
   attachPage, profileConfig, getProfileState, viewportOptionOf,
+  autoProfileNameOf,
 } from "../session.js";
+import { currentNsKey } from "../session/namespace.js";
 
 export async function openTool(configOrArgs: BrowserConfig | Record<string, any>, maybeArgs?: Record<string, any>) {
   const isSingleArg = maybeArgs === undefined;
@@ -270,10 +272,15 @@ export async function profileTool(config: BrowserConfig, args: Record<string, an
   }
   if (action === "use") {
     const name = String(args.name ?? "");
-    if (name !== "default" && !available.includes(name)) {
-      throw new Error(`unknown profile: ${name} (available: ${["default", ...available].join(", ")})`);
+    // 可切换目标 = 配置声明的 profile ∪ 当前已绑定名 ∪ autoProfile 派生名。
+    // 只认 config.profiles 会让 autoProfile 会话"切出去就切不回来"(派生名不在配置里)。
+    const bound = currentProfileOf();
+    const autoName = config.autoProfile === true ? autoProfileNameOf(currentNsKey()) : undefined;
+    const allowed = new Set(["default", ...available, bound, ...(autoName !== undefined ? [autoName] : [])]);
+    if (!allowed.has(name)) {
+      throw new Error(`unknown profile: ${name} (available: ${[...allowed].join(", ")})`);
     }
-    setCurrentProfile(name);
+    await setCurrentProfile(name);
     return { current: currentProfileOf(), profiles: available.map(describe) };
   }
   throw new Error(`unknown profile action: ${action}`);

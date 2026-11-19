@@ -13,6 +13,8 @@ export const BROWSER_CONFIG_SCHEMA: ConfigSchema = {
   userDataDir: { type: "string" },
   viewport: { type: "any", optional: true }, // "window" | { width, height };形状在 session 层校验
   profiles: { type: "any" },
+  defaultProfile: { type: "string" },
+  autoProfile: { type: "boolean" },
   screenshotDir: { type: "string" },
   downloadDir: { type: "string" },
   workspaceDir: { type: "string" },
@@ -51,6 +53,8 @@ export const BROWSER_DEFAULT_CONFIG = {
   headless: false, // 本机调试默认有头(人工登录友好);服务器场景可显式覆盖为 true
   userDataDir: "",
   profiles: {},
+  defaultProfile: "default", // 实例级 profile 绑定(路线 B1):跨进程并行时各进程绑定独立 profile(登录态各自隔离)
+  autoProfile: false, // 会话级自动隔离(路线 B2,opt-in):scope=session 下每会话派生独立 profile 与 userDataDir
   screenshotDir: ".dsh-browser/screenshots",
   downloadDir: ".dsh-browser/downloads",
   workspaceDir: "",

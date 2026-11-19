@@ -15,6 +15,7 @@ import {
   clearPendingConfirm,
   getProfileState,
   savedRecordings,
+  setCurrentProfile,
 } from "../src/browser/session.js";
 import { SHARED_NS, nsOf, nsRegistryOf, runInNs } from "../src/browser/session/namespace.js";
 import type { PlainToolDefinition, ReefContext } from "../src/lib/types.js";
@@ -103,5 +104,51 @@ describe("面板重跑路由(C3):sessionId 元数据消费方", () => {
     expect(nsOf("rr-sess-22222222").profiles.size).toBe(0);
     savedRecordings.delete("rr-routed");
     void SHARED_NS;
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 路线 B1/B2 接线:包装层是 applyProfileBinding 的唯一调用点 ——
+// 若有人删掉那一行,这里必须变红(此前 600+ 用例全绿而接线已断)。
+// ---------------------------------------------------------------------------
+describe("register 包装层:profile 自动绑定接线(路线 B1/B2)", () => {
+  it("defaultProfile:未 pinned 会话在工具调用时被绑定到该 profile", async () => {
+    const registered = buildRegistered({ defaultProfile: "work", timeoutMs: 5000 });
+    const def = registered.get("browser_status");
+    if (def === undefined) throw new Error("browser_status 未注册");
+    const exec = { agent: { id: "rw-sess-work" } } as any;
+    await def.execute({}, exec);
+    expect(nsOf("rw-sess-work").currentProfile).toBe("work");
+  });
+
+  it("autoProfile:每会话绑定各自的 session-<key> profile", async () => {
+    const registered = buildRegistered({ autoProfile: true, timeoutMs: 5000 });
+    const def = registered.get("browser_status");
+    if (def === undefined) throw new Error("browser_status 未注册");
+    await def.execute({}, { agent: { id: "rw-sess-a" } } as any);
+    await def.execute({}, { agent: { id: "rw-sess-b" } } as any);
+    expect(nsOf("rw-sess-a").currentProfile).toBe("session-rw-sess-a");
+    expect(nsOf("rw-sess-b").currentProfile).toBe("session-rw-sess-b");
+  });
+
+  it("显式 browser_profile use(pinned)后,配置绑定不再改写会话", async () => {
+    const registered = buildRegistered({ defaultProfile: "work", timeoutMs: 5000 });
+    const def = registered.get("browser_status");
+    if (def === undefined) throw new Error("browser_status 未注册");
+    const exec = { agent: { id: "rw-sess-pin" } } as any;
+    await def.execute({}, exec);
+    expect(nsOf("rw-sess-pin").currentProfile).toBe("work");
+    // 模拟用户显式切换(等价 browser_profile use)
+    runInNs("rw-sess-pin", () => setCurrentProfile("personal"));
+    await def.execute({}, exec);
+    expect(nsOf("rw-sess-pin").currentProfile).toBe("personal");
+  });
+
+  it("缺省 defaultProfile=default:零写入,保持初始值", async () => {
+    const registered = buildRegistered({ timeoutMs: 5000 });
+    const def = registered.get("browser_status");
+    if (def === undefined) throw new Error("browser_status 未注册");
+    await def.execute({}, { agent: { id: "rw-sess-plain" } } as any);
+    expect(nsOf("rw-sess-plain").currentProfile).toBe("default");
   });
 });

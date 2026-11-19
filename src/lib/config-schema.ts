@@ -63,6 +63,10 @@ export const Config = z.object({
   screenshotMaxAgeDays: volatileField(z.number().min(0).step(1).default(7)),
   /** 截图保留数量(0 = 不按数量清理)。 */
   screenshotMaxCount: volatileField(z.number().min(0).step(1).default(200)),
+  /** 实例级 profile 绑定(路线 B1):未显式 browser_profile use 的会话落在该 profile。 */
+  defaultProfile: volatileField(z.string().default("default")),
+  /** 会话级自动隔离(路线 B2,opt-in):scope=session 下每会话派生独立 profile 与 userDataDir。 */
+  autoProfile: volatileField(z.boolean().default(false)),
   /** 多会话隔离:session(按调用方会话分桶,P1 默认)| shared(全局单桶,兼容旧行为)。 */
   scope: volatileField(z.union(["session", "shared"]).default("session")),
   /** 并发浏览器实例上限(超限驱逐最久空闲的会话浏览器)。 */
