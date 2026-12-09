@@ -9,6 +9,7 @@
 // 面板人工等待单槽:第二个会话发起人工等待时由 assertHumanWaitSlotAvailable
 // 抛结构化错误(附占用方短 id 与出路指引),不再互相覆盖。
 import { nsOf, nsRegistryOf, shortNs, type Namespace, type NsKey } from "./namespace.js";
+import { nudgeLeases } from "./lease.js"; // 保护信标:登记即推进占用账本,压窄跨进程接管盲窗
 
 // 挂起状态类型已上移 ns-core(Namespace 容器需要);此处转发保持既有 import 路径。
 export type {
@@ -42,6 +43,7 @@ export function isInteractivePanelPresent(): boolean {
 /** 当前命名空间设置人工接管等待提示(工具侧,ALS 作用域)。 */
 export function setPauseInstruction(instruction: string): void {
   nsOf().collaboration.pauseState = { instruction, startedAt: Date.now() };
+  nudgeLeases(); // 挂起即保活:竞争方读账本不能判本会话空闲
 }
 
 /** 清除当前命名空间的人工接管等待(工具侧,ALS 作用域)。 */
@@ -69,6 +71,7 @@ export function currentPause(): NsPauseState | null {
 /** 当前命名空间登记待审批请求(工具侧,ALS 作用域)。 */
 export function setPendingConfirm(entry: PendingConfirm): void {
   nsOf().collaboration.pendingConfirm = entry;
+  nudgeLeases(); // 挂起即保活:竞争方读账本不能判本会话空闲
 }
 
 /** 当前命名空间的待审批请求(工具侧轮询用,ALS 作用域)。 */
@@ -115,6 +118,7 @@ export function resolveConfirm(id: string, decision: "allowed" | "denied"): bool
 /** 当前命名空间登记登录等待请求(工具侧,ALS 作用域)。 */
 export function setPendingLoginWait(entry: PendingLoginWait): void {
   nsOf().collaboration.pendingLoginWait = entry;
+  nudgeLeases(); // 挂起即保活:竞争方读账本不能判本会话空闲
 }
 
 /** 当前命名空间的登录等待请求(工具侧轮询用,ALS 作用域)。 */
@@ -157,6 +161,7 @@ export function resolveLoginWait(id: string): boolean {
 /** 当前命名空间登记点选教学请求(工具侧,ALS 作用域)。 */
 export function setPendingPick(entry: PendingPick): void {
   nsOf().collaboration.pendingPick = entry;
+  nudgeLeases(); // 挂起即保活:竞争方读账本不能判本会话空闲
 }
 
 /** 当前命名空间的点选请求(工具侧轮询用,ALS 作用域)。 */
@@ -247,6 +252,7 @@ export function assertHumanWaitSlotAvailable(wantKind: string): void {
 /** live 工具调用开始(register 包装层调用;计入调用方命名空间)。 */
 export function noteToolStart(): void {
   nsOf().collaboration.toolInFlight++;
+  nudgeLeases(); // 在途即保活:把接管盲窗从 30s 心跳压到毫秒级(lease.ts nudgeLeases)
 }
 
 /** live 工具调用结束(成功/失败都算结束)。 */

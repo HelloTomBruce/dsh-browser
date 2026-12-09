@@ -123,6 +123,14 @@ describe("checkAutoProfiles(路线 B2 目录清单)", () => {
 });
 
 describe("doctorTool", () => {
+  // 测试隔离:当前会话生效目录用例会创建命名空间(如 doctor-cur-ns),防止泄漏进
+  // 后续用例的 namespaces 区块 / 共享目录预警视图
+  afterEach(() => {
+    for (const key of [...nsRegistryOf().keys()]) {
+      if (key !== SHARED_NS) nsRegistryOf().delete(key);
+    }
+  });
+
   it("全绿时 summary.ok=true,checks 覆盖关键项", async () => {
     const r = await doctorTool({ ...CONFIG, workspaceDir: tmp, executablePath: process.execPath }, {});
     const names = (r.checks as any[]).map((c) => c.name);
@@ -159,6 +167,123 @@ describe("doctorTool", () => {
     expect(lock.advice).toBeDefined();
     expect(r.summary.failed).toBe(1);
     expect(r.summary.ok).toBe(false);
+  });
+
+  it("held 锁 + pid 一致的合法账本 → singleton-lock detail 渲染占用账本与会话短 id", async () => {
+    const dir = join(tmp, "profile-lease");
+    mkdirSync(dir);
+    symlinkSync(`${hostname()}-${process.pid}`, join(dir, "SingletonLock"));
+    writeFileSync(
+      join(dir, "dsh-browser-lease.json"),
+      JSON.stringify({
+        v: 1,
+        pid: process.pid,
+        host: hostname(),
+        nsKey: "other-sess-0042",
+        profile: "default",
+        startedAt: Date.now() - 3_600_000,
+        touchedAt: Date.now() - 600_000, // 空闲 10min ≥ 宽限
+      }),
+      "utf8",
+    );
+    const r = await doctorTool({ ...CONFIG, workspaceDir: tmp, userDataDir: dir, executablePath: process.execPath }, {});
+    const lock = (r.checks as any[]).find((c) => c.name === "singleton-lock");
+    expect(lock.ok).toBe(false);
+    expect(lock.detail).toContain("占用账本");
+    expect(lock.detail).toContain("other-se"); // nsKey 前 8 位
+    expect(lock.detail).toContain("已超空闲宽限");
+  });
+
+  it("账本 pid 与锁不一致 → 标注残留账本,不做接管承诺", async () => {
+    const dir = join(tmp, "profile-lease-stale");
+    mkdirSync(dir);
+    symlinkSync(`${hostname()}-${process.pid}`, join(dir, "SingletonLock"));
+    writeFileSync(
+      join(dir, "dsh-browser-lease.json"),
+      JSON.stringify({
+        v: 1,
+        pid: process.pid + 1, // 与锁不一致:上一轮持有的残留
+        host: hostname(),
+        nsKey: "old-sess-00001",
+        profile: "default",
+        startedAt: 1,
+        touchedAt: Date.now() - 600_000,
+      }),
+      "utf8",
+    );
+    const r = await doctorTool({ ...CONFIG, workspaceDir: tmp, userDataDir: dir, executablePath: process.execPath }, {});
+    const lock = (r.checks as any[]).find((c) => c.name === "singleton-lock");
+    expect(lock.detail).toContain("不一致");
+    expect(lock.detail).not.toContain("将自动接管");
+  });
+
+  it("畸形账本(nsKey 非字符串)→ doctor 不崩,按无账本渲染(R1 回归)", async () => {
+    const dir = join(tmp, "profile-lease-bad");
+    mkdirSync(dir);
+    symlinkSync(`${hostname()}-${process.pid}`, join(dir, "SingletonLock"));
+    writeFileSync(
+      join(dir, "dsh-browser-lease.json"),
+      JSON.stringify({ v: 1, pid: process.pid, host: hostname(), nsKey: 42, profile: "default", startedAt: 1, touchedAt: Date.now() }),
+      "utf8",
+    );
+    const r = await doctorTool({ ...CONFIG, workspaceDir: tmp, userDataDir: dir, executablePath: process.execPath }, {});
+    const lock = (r.checks as any[]).find((c) => c.name === "singleton-lock");
+    expect(lock.ok).toBe(false); // 锁占用仍如实报告
+    expect(lock.detail).not.toContain("占用账本"); // 账本畸形 → 按无账本降级
+    expect(r.summary.failed).toBe(1); // doctor 整体正常完成,只有锁一项失败
+  });
+
+  it("defaultProfile/profiles 的解析目录逐个锁探活:派生/显式目录上的占用不再漏报", async () => {
+    const zcodeDir = join(tmp, "zcode");
+    mkdirSync(zcodeDir);
+    symlinkSync(`${hostname()}-${process.pid}`, join(zcodeDir, "SingletonLock")); // 锁被存活进程持有
+    const r = await doctorTool(
+      {
+        ...CONFIG,
+        workspaceDir: tmp,
+        executablePath: process.execPath,
+        profiles: { zcode: { userDataDir: zcodeDir } },
+      },
+      {},
+    );
+    const lock = (r.checks as any[]).find((c) => c.name === "profile-lock(zcode)");
+    expect(lock).toBeDefined();
+    expect(lock.ok).toBe(false); // 真实案例回归:doctor 曾全绿,但启动用的目录锁被占
+    expect(lock.detail).toContain(zcodeDir);
+    expect(lock.advice).toBeDefined();
+    expect(r.summary.ok).toBe(false);
+  });
+
+  it("全局目录与 profile 解析目录相同 → 只出一份 singleton-lock,不重复检查", async () => {
+    const dir = join(tmp, "same");
+    const r = await doctorTool(
+      { ...CONFIG, workspaceDir: tmp, userDataDir: dir, executablePath: process.execPath, profiles: { p1: { userDataDir: dir } } },
+      {},
+    );
+    const names = (r.checks as any[]).map((c) => c.name);
+    expect(names.filter((n) => n === "singleton-lock").length).toBe(1);
+    expect(names.filter((n) => n.startsWith("profile-lock")).length).toBe(0);
+  });
+
+  it("当前会话生效的 profile 目录被标注(当前会话生效目录)", async () => {
+    const workDir = join(tmp, "work");
+    mkdirSync(workDir);
+    const r = await runInNs("doctor-cur-ns", async () => {
+      nsOf("doctor-cur-ns").currentProfile = "work";
+      return doctorTool(
+        {
+          ...CONFIG,
+          workspaceDir: tmp,
+          executablePath: process.execPath,
+          userDataDir: join(tmp, "global"),
+          profiles: { work: { userDataDir: workDir } },
+        },
+        {},
+      );
+    });
+    const lock = (r.checks as any[]).find((c) => c.name === "profile-lock(work)");
+    expect(lock).toBeDefined();
+    expect(lock.detail).toContain("(当前会话生效目录)");
   });
 
   it("面板探针:注入后可达通过 / 失败报错", async () => {

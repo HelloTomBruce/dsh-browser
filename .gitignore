@@ -5,3 +5,12 @@ node_modules
 .DS_Store
 .zcode/
 .de-env.sh
+
+# 会话检查点与非本仓库的一次性产物(与插件源码无关)
+.checkpoints/
+assets/
+intro-video/
+ai-screen.meta.json
+dsl.json
+projects.json
+xihu-poem/

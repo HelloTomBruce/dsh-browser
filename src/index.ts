@@ -19,6 +19,7 @@ import { registerBrowserApi } from "./browser/ui.js";
 import { setDoctorProbe } from "./browser/tools.js";
 import { closeAllNamespaces, sweepScreenshotDir } from "./browser/session.js";
 import { startReaper, stopReaper } from "./browser/session/reaper.js";
+import { startLeaseHeartbeat, stopLeaseHeartbeat } from "./browser/session/lease.js";
 import { loadRecordings } from "./browser/recordings.js";
 import type { BrowserConfig } from "./browser/types.js";
 
@@ -219,10 +220,15 @@ export function apply(ctx: ReefContext, rawConfig: Record<string, any>) {
   // 字段,定时器每轮读取最新值;定时器路径显式持 ns key,不走 ALS(6.4)。
   startReaper(config as BrowserConfig);
 
+  // 5.6) 跨进程占用账本心跳(30s):仅推进「活跃/受保护」会话的 touchedAt,
+  // 让并发进程能按与进程内驱逐相同的空闲宽限自动接管空闲 profile。
+  startLeaseHeartbeat();
+
   // 6) 插件卸载时清理浏览器会话与定时器。
   ctx.effect(() => () => {
     clearInterval(sweepTimer);
     stopReaper();
+    stopLeaseHeartbeat();
     void closeAllNamespaces().catch(() => {});
   });
 }

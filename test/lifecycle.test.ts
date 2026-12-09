@@ -7,6 +7,8 @@
 //   豁免,关浏览器保留元数据;定时器 60s 周期、显式持 ns key 不走 ALS。
 // vi.mock playwright-core,不启动真实浏览器。
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync } from "node:fs";
+import { spawn } from "node:child_process";
 import {
   closeBrowser,
   closeNamespace,
@@ -28,6 +30,7 @@ import {
   userDataDirOwnersOf,
   runInNs,
 } from "../src/browser/session/namespace.js";
+import { ownedLeaseDirs, readLease, releaseLease } from "../src/browser/session/lease.js";
 import {
   REAPER_INTERVAL_MS,
   reapOnce,
@@ -37,8 +40,11 @@ import {
 } from "../src/browser/session/reaper.js";
 import type { BrowserConfig } from "../src/browser/types.js";
 
-/** mock 的 context 带真实事件表:可 __emit("close") 模拟浏览器崩溃(断连自愈测试)。 */
-const mockCtl = vi.hoisted(() => ({ lastContext: null as any }));
+/** mock 的 context 带真实事件表:可 __emit("close") 模拟浏览器崩溃(断连自愈测试)。
+ * browserPid 可由测试注入一个「存活且 ≠ 宿主 pid」的进程号:生产中 SingletonLock 与
+ * 占用账本都指向 Chromium 子进程,宿主 pid 与锁 pid 永不相等 —— 这条同源不变量是
+ * 跨进程接管判据命中的前提(C1 回归守卫)。 */
+const mockCtl = vi.hoisted(() => ({ lastContext: null as any, browserPid: null as number | null }));
 
 vi.mock("playwright-core", () => {
   const makeEmitter = (extra: Record<string, any>) => {
@@ -55,7 +61,12 @@ vi.mock("playwright-core", () => {
   return {
     chromium: {
       launchPersistentContext: async () => {
-        const ctx = makeEmitter({ pages: () => [], close: async () => {} });
+        const pid = mockCtl.browserPid ?? process.ppid; // 兜底:宿主父进程,存活
+        const ctx = makeEmitter({
+          pages: () => [],
+          close: async () => {},
+          browser: () => ({ process: () => ({ pid }) }),
+        });
         mockCtl.lastContext = ctx;
         return ctx;
       },
@@ -80,7 +91,9 @@ const fakeContext = () => ({ close: async () => {}, pages: () => [], on: () => {
 afterEach(() => {
   stopReaper();
   vi.useRealTimers();
+  mockCtl.browserPid = null;
   userDataDirOwnersOf().clear();
+  for (const dir of ownedLeaseDirs()) releaseLease(dir);
   for (const key of [...nsRegistryOf().keys()]) {
     if (key !== SHARED_NS) nsRegistryOf().delete(key);
   }
@@ -220,6 +233,66 @@ describe("userDataDir 占用自愈驱逐(决策点 D1/D5:5 分钟宽限)", () =>
     expect(userDataDirOwnersOf().get(DIR_1)).toBe(NS_1);
     expect(nsOf(NS_1).profiles.get("default")?.context).not.toBeNull();
     runInNs(NS_1, () => noteToolEnd());
+  });
+});
+
+describe("占用登记一致性 GC(占用真值 = 在世句柄,登记表只是索引)", () => {
+  it("占用方浏览器已崩(句柄为空)但登记未释放 → 启动方直接成功,不报 occupied 也不等驱逐宽限", async () => {
+    await runInNs(NS_1, () => launchProfile("default", persistent(DIR_1)));
+    // 模拟崩溃:外部关闭 → 断连自愈清句柄(userDataDirOwners 登记保留 → 僵尸登记)
+    mockCtl.lastContext.__emit("close");
+    expect(nsOf(NS_1).profiles.get("default")?.context ?? null).toBeNull();
+    expect(userDataDirOwnersOf().get(DIR_1)).toBe(NS_1);
+    // NS_2 启动同目录:登记 GC 摘僵尸(此前的行为要等 5min 宽限驱逐或 30min Reaper)
+    await expect(
+      runInNs(NS_2, () => launchProfile("default", persistent(DIR_1))),
+    ).resolves.toBeUndefined();
+    expect(userDataDirOwnersOf().get(DIR_1)).toBe(NS_2);
+    expect(nsOf(NS_1).profiles.get("default")?.context ?? null).toBeNull(); // NS_1 句柄为空,未被"驱逐"(本来就空)
+  });
+
+  it("占用方有在世句柄 → GC 不动登记,保护路径照旧(结构化错误)", async () => {
+    await runInNs(NS_1, () => launchProfile("default", persistent(DIR_1)));
+    nsOf(NS_1).lastTouchAt = Date.now() - 60_000; // 宽限期内(不可驱逐)
+    const err = await runInNs(NS_2, () =>
+      launchProfile("default", persistent(DIR_1)).then(
+        () => null,
+        (e) => e,
+      ),
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect(err.code).toBe("userDataDirOccupied");
+    expect(userDataDirOwnersOf().get(DIR_1)).toBe(NS_1); // 登记未被 GC 误摘
+    expect(nsOf(NS_1).profiles.get("default")?.context).not.toBeNull();
+  });
+
+  it("占用方 ns 已不在注册表 → 摘除孤儿登记,启动方成功", async () => {
+    userDataDirOwnersOf().set(DIR_1, "lc-sess-gone0001"); // 无对应 ns 的纯僵尸登记
+    await expect(
+      runInNs(NS_2, () => launchProfile("default", persistent(DIR_1))),
+    ).resolves.toBeUndefined();
+    expect(userDataDirOwnersOf().get(DIR_1)).toBe(NS_2);
+  });
+});
+
+describe("占用账本 pid 同源不变量(C1 回归守卫)", () => {
+  it("lease 记录 Chromium 子进程 pid(≠宿主 pid),与 SingletonLock 指向同源 —— 接管判据 lease.pid===锁 pid 才可能命中", async () => {
+    // 生产中 SingletonLock 由 Chromium 子进程写入(宿主 pid 永不出现在锁里);
+    // 注入一个真实存活、非本进程的 pid 模拟浏览器子进程(worker 线程池下 ppid===pid,
+    // 不能直接用 ppid,起一个哑进程兜底)
+    const dummy = spawn(process.execPath, ["-e", "setInterval(() => {}, 1e6)"], { stdio: "ignore" });
+    mockCtl.browserPid = dummy.pid ?? null;
+    try {
+      mkdirSync(DIR_1, { recursive: true }); // 账本需真实落盘
+      await runInNs(NS_1, () => launchProfile("default", persistent(DIR_1)));
+      const lease = readLease(DIR_1);
+      expect(lease).not.toBeNull();
+      expect(lease!.pid).toBe(dummy.pid); // 浏览器子进程 pid = 锁指向
+      expect(lease!.pid).not.toBe(process.pid); // 绝不是宿主自身 pid —— 写错这里接管即死代码
+    } finally {
+      dummy.kill();
+      mockCtl.browserPid = null;
+    }
   });
 });
 

@@ -7,8 +7,9 @@ import type { BrowserConfig } from "../types.js";
 import { currentProfileOf, loadPlaywright, activePage, getPage, stateOf, profileStatesOf, namespacesOf, pendingHumanWaitKindOf } from "../session.js";
 import { nsIdleMs, shortNs, userDataDirOwnersOf, type Namespace, type NsKey } from "../session/namespace.js";
 import { probeSingletonLock } from "../session/singleton.js";
+import { readLease } from "../session/lease.js";
 import { effectiveUserDataDir } from "../session/profile.js";
-import { dirEvictGraceMs } from "../session/eviction.js";
+import { dirEvictGraceMs, DIR_EVICT_GRACE_MS } from "../session/eviction.js";
 import { workspaceBaseDir } from "../../lib/tools.js";
 
 /** 一项诊断结果(ok=false 时附 advice 修复建议)。导出供测试。 */
@@ -92,10 +93,25 @@ export function checkSingletonLock(userDataDir: string): DoctorCheck {
         };
   }
   const remoteHost = lock.host && lock.host !== hostname() ? ` · 主机 ${lock.host}` : "";
+  // 占用账本(跨进程空闲接管数据源):展示持有方会话与活跃度,让「何时能自动接管」可预测。
+  // 只在账本 pid 与锁 pid 一致时做接管承诺 —— 不一致是上一轮持有的残留账本,接管判据不会采信。
+  const lease = readLease(userDataDir);
+  let leaseLine = "";
+  if (lease !== null && lease.host === hostname()) {
+    if (lease.pid !== lock.pid) {
+      leaseLine = " · 占用账本与锁 pid 不一致(上一轮持有的残留,接管判据不会采信)";
+    } else {
+      const idleSec = Math.max(0, Math.round((Date.now() - lease.touchedAt) / 1000));
+      const graceSec = Math.round(DIR_EVICT_GRACE_MS / 1000);
+      leaseLine =
+        ` · 占用账本:会话 ${lease.nsKey.slice(0, 8)}/profile ${lease.profile},最后活跃 ${idleSec}s 前` +
+        (idleSec >= graceSec ? "(已超空闲宽限,他进程下次启动将自动接管)" : `(空闲宽限 ${graceSec}s 后可被他进程自动接管)`);
+    }
+  }
   return {
     name,
     ok: false,
-    detail: `Singleton 锁被存活进程占用:PID ${lock.pid}${remoteHost} · ${lock.lockPath}`,
+    detail: `Singleton 锁被存活进程占用:PID ${lock.pid}${remoteHost} · ${lock.lockPath}${leaseLine}`,
     advice:
       `这是 launchPersistentContext 启动即报 "Target page, context or browser has been closed" 的常见根因:` +
       `若该进程是 dsh-browser 启动的残留浏览器(命令行含 --user-data-dir=<本目录>),下次启动将自动回收;` +
@@ -207,7 +223,25 @@ export async function doctorTool(config: BrowserConfig, _args: Record<string, an
     }
   }
 
-  // 2) userDataDir 可写性 + Singleton 锁残留实例
+  // 2) userDataDir 可写性 + Singleton 锁残留实例 —— 覆盖「启动真正会用的」每个持久化目录:
+  //    全局 userDataDir、defaultProfile、显式 profiles、当前会话生效 profile 的解析目录。
+  //    只查全局目录会漏掉派生目录上的锁(真实案例:doctor 全绿,但 defaultProfile 派生的
+  //    profiles/<name> 目录被其他实例的锁占着,启动照败 —— 检查的目录和启动用的不是同一个)。
+  const currentProfile = currentProfileOf();
+  const defaultProfile =
+    typeof config.defaultProfile === "string" && config.defaultProfile !== "" ? config.defaultProfile : "default";
+  const persistentDirs = new Map<string, Set<string>>(); // resolve 后目录 → 认领它的 profile 名集合
+  const addPersistentDir = (dir: string | undefined, profile: string): void => {
+    if (!dir) return; // undefined / ""(显式退出持久化)= 非持久化,临时目录天然无锁
+    const set = persistentDirs.get(resolve(dir)) ?? new Set<string>();
+    set.add(profile);
+    persistentDirs.set(resolve(dir), set);
+  };
+  addPersistentDir(config.userDataDir, "default(继承全局)");
+  for (const name of new Set<string>([defaultProfile, ...Object.keys(config.profiles ?? {}), currentProfile])) {
+    addPersistentDir(effectiveUserDataDir(name, config), name);
+  }
+
   if (config.userDataDir) {
     const w = checkWritableDir(config.userDataDir);
     checks.push({
@@ -219,6 +253,19 @@ export async function doctorTool(config: BrowserConfig, _args: Record<string, an
     checks.push(checkSingletonLock(config.userDataDir));
   } else {
     checks.push({ name: "userDataDir", ok: true, detail: "未配置(登录态随会话,DSH 重启后失效)" });
+  }
+  // 其余解析目录(与全局不同目录的)逐个锁探活;名字带 profile 名,失败一眼定位到人
+  const globalDirAbs = config.userDataDir ? resolve(config.userDataDir) : "";
+  for (const [dir, profiles] of persistentDirs) {
+    if (dir === globalDirAbs) continue; // 全局目录已由上面的 singleton-lock 检查覆盖
+    const lock = checkSingletonLock(dir);
+    const names = [...profiles].join("/");
+    checks.push({
+      name: `profile-lock(${names})`,
+      ok: lock.ok,
+      detail: `${dir}${profiles.has(currentProfile) ? "(当前会话生效目录)" : ""} — ${lock.detail}`,
+      ...(!lock.ok ? { advice: lock.advice } : {}),
+    });
   }
 
   // 2.5) autoProfile 会话目录清单(路线 B2;未开启时跳过,信息性恒 ok)

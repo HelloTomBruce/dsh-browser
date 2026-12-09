@@ -4,8 +4,9 @@
 //   通过才 TERM→KILL;不可验证/平台不支持 → code=singletonLockOccupied 结构化错误;
 // - launchProfile 集成:锁被不可验证进程持有 → 启动前即抛结构化错误(候选循环之前)。
 // 进程探测经 setSingletonProbe 注入,不发真实 ps/kill。
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { launchProfile } from "../src/browser/session.js";
@@ -454,5 +455,131 @@ describe("launchProfile 集成:持锁即抛,候选循环之前", () => {
     expect(err.code).toBeUndefined();
     expect(err.message).toContain("could not launch a Chromium-based browser");
     expect(err.message).toContain("ProcessSingleton"); // 首因不被吞
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 跨进程空闲接管(占用账本,session/lease.ts):锁被存活非孤儿进程持有(owned)
+// 时,若占用账本证明对方会话已空闲 ≥ 宽限,放行 TERM→KILL 回收 —— 政策与进程内
+// 「空闲占用方驱逐」对称。账本缺失/新鲜/pid 不符/非本机一律维持 owned(安全方向)。
+// ---------------------------------------------------------------------------
+describe("跨进程空闲接管(占用账本)", () => {
+  const takeoverOpts = { ...tinyOpts, idleGraceMs: 60_000 };
+  /** 锁与账本共同指向的「Chromium 子进程」pid:生产中 ≠ 写账本的宿主 pid,且必须
+   * 真实存活(probeSingletonLock 走真实 kill(pid,0) 探活,合成 pid 会被判 stale)。 */
+  let holderPid = 0;
+  let dummy: ReturnType<typeof import("node:child_process").spawn> | null = null;
+
+  beforeEach(() => {
+    if (process.ppid && process.ppid !== process.pid) {
+      holderPid = process.ppid; // 常规进程池:宿主父进程存活且 ≠ 本 pid
+    } else {
+      // worker 线程池下 ppid === pid:起一个哑进程兜底
+      dummy = spawn(process.execPath, ["-e", "setInterval(() => {}, 1e6)"], { stdio: "ignore" });
+      holderPid = dummy.pid!;
+    }
+  });
+
+  afterEach(() => {
+    dummy?.kill();
+    dummy = null;
+  });
+
+  /** 写一份指向 lockPid 的占用账本;touchedAt 相对 now 的偏移可控制空闲度。 */
+  function writeLease(dir: string, lockPid: number, touchedAtOffsetMs: number, host = hostname()): void {
+    writeFileSync(
+      join(dir, "dsh-browser-lease.json"),
+      JSON.stringify({
+        v: 1,
+        pid: lockPid,
+        host,
+        nsKey: "other-sess-0001",
+        profile: "default",
+        startedAt: Date.now() - 3_600_000,
+        touchedAt: Date.now() + touchedAtOffsetMs,
+      }),
+      "utf8",
+    );
+  }
+
+  /** 锁 + 存活非孤儿 + 归属验证全通过的标准场景(账本是唯一的变量)。 */
+  function heldByLiveSession(tag: string) {
+    const dir = freshDir(tag);
+    symlinkSync(`${hostname()}-${holderPid}`, join(dir, "SingletonLock"));
+    const p = fakeProbe(verifiedCommand(dir), { ppid: holderPid + 1 }); // 父进程存活 → owned
+    setSingletonProbe(p);
+    return { dir, p };
+  }
+
+  it("账本证明对方会话已空闲 ≥ 宽限 → 放行回收(此前只能 owned 报错)", async () => {
+    const { dir, p } = heldByLiveSession("lease-takeover");
+    writeLease(dir, holderPid, -10 * 60_000); // 最后活跃 10 分钟前
+    await expect(reclaimStaleSingleton(dir, takeoverOpts)).resolves.toMatchObject({ action: "reclaimed-term" });
+    expect(p.signals).toEqual(["SIGTERM"]);
+  });
+
+  it("账本新鲜(对方仍在活跃使用)→ 维持 owned 报错,不 kill", async () => {
+    const { dir, p } = heldByLiveSession("lease-fresh");
+    writeLease(dir, holderPid, -30_000); // 最后活跃 30s 前
+    const err = await reclaimStaleSingleton(dir, takeoverOpts).then(
+      () => null,
+      (e) => e,
+    );
+    expect(err.reasonCode).toBe("owned");
+    expect(err.message).toContain("请勿 kill");
+    expect(p.signals).toEqual([]);
+  });
+
+  it("无账本(旧版本持有方/外来进程)→ 维持 owned 报错(向后兼容)", async () => {
+    const { dir, p } = heldByLiveSession("lease-none");
+    const err = await reclaimStaleSingleton(dir, takeoverOpts).then(
+      () => null,
+      (e) => e,
+    );
+    expect(err.reasonCode).toBe("owned");
+    expect(p.signals).toEqual([]);
+  });
+
+  it("账本 pid 与锁 pid 不一致 → 不信任账本,维持 owned", async () => {
+    const { dir, p } = heldByLiveSession("lease-pid");
+    writeLease(dir, 9999, -10 * 60_000); // 旧一轮持有的残留账本
+    const err = await reclaimStaleSingleton(dir, takeoverOpts).then(
+      () => null,
+      (e) => e,
+    );
+    expect(err.reasonCode).toBe("owned");
+    expect(p.signals).toEqual([]);
+  });
+
+  it("账本来自其他主机(共享 HOME)→ 不信任账本,维持 owned", async () => {
+    const { dir, p } = heldByLiveSession("lease-host");
+    writeLease(dir, holderPid, -10 * 60_000, "other-machine");
+    const err = await reclaimStaleSingleton(dir, takeoverOpts).then(
+      () => null,
+      (e) => e,
+    );
+    expect(err.reasonCode).toBe("owned");
+    expect(p.signals).toEqual([]);
+  });
+
+  it("账本损坏(半截 JSON)→ 按无账本处理,维持 owned(安全方向)", async () => {
+    const { dir, p } = heldByLiveSession("lease-corrupt");
+    writeFileSync(join(dir, "dsh-browser-lease.json"), '{"v":1,"pid":4242,"h', "utf8");
+    const err = await reclaimStaleSingleton(dir, takeoverOpts).then(
+      () => null,
+      (e) => e,
+    );
+    expect(err.reasonCode).toBe("owned");
+    expect(p.signals).toEqual([]);
+  });
+
+  it("TERM 超时 → KILL 兜底(接管路径同样成立)", async () => {
+    const dir = freshDir("lease-takeover-kill");
+    symlinkSync(`${hostname()}-${holderPid}`, join(dir, "SingletonLock"));
+    const p = fakeProbe(verifiedCommand(dir), { ppid: holderPid + 1, termDies: false }); // 父存活 + TERM 不退
+    setSingletonProbe(p);
+    writeLease(dir, holderPid, -10 * 60_000);
+    await expect(reclaimStaleSingleton(dir, takeoverOpts)).resolves.toMatchObject({ action: "reclaimed-kill" });
+    expect(p.signals).toEqual(["SIGTERM", "SIGKILL"]);
   });
 });

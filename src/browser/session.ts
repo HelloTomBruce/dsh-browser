@@ -20,6 +20,7 @@ import { sessionTracer } from "./session/tracer.js";
 import { screencastManager } from "./session/screencast.js";
 import { nsOf, nsRegistryOf, runInNs, currentNsKey, shortNs, userDataDirOwnersOf, hasPendingHumanWait, nsIdleMs, type Namespace, type NsKey } from "./session/namespace.js";
 import { probeSingletonLock, reclaimStaleSingleton, singletonLockOccupiedError } from "./session/singleton.js";
+import { acquireLease, releaseLease } from "./session/lease.js";
 import { profileConfig } from "./session/profile.js";
 import { dirEvictGraceMs, evictableNamespace, liveBrowserSlots, occupantLines } from "./session/eviction.js";
 
@@ -426,31 +427,45 @@ export async function launchProfile(name: string, config: BrowserConfig): Promis
   // profile 回切)不受影响。
   const userDataDirAbs = resolved.userDataDir ? resolve(resolved.userDataDir) : "";
   if (userDataDirAbs !== "") {
-    const owner = userDataDirOwnersOf().get(userDataDirAbs);
-    if (owner !== undefined && owner !== nsKey) {
-      // 目录占用自愈(决策点 D1/D4):占用方多数是其他会话用完没关的空闲浏览器
-      // (Reaper TTL 默认 30 分钟,期间新会话全被阻塞)。满足「无人工挂起 +
-      // 无在途调用 + idle ≥ 宽限(默认 5 分钟,不超过 idleTtlMs)」先驱逐再启动;
-      // 任一保护条件命中则维持下方结构化错误(occupantLines 有在途/挂起明细)。
-      const ownerNs = namespacesOf().get(owner);
-      if (ownerNs !== undefined && evictableNamespace(ownerNs, Date.now(), dirEvictGraceMs(config))) {
-        debugLog(`目录占用自愈:会话 ${shortNs(nsKey)} 驱逐空闲占用方 ${shortNs(owner)} 释放 ${userDataDirAbs}`);
-        await closeNamespace(ownerNs).catch(() => {});
+    const firstOwner = userDataDirOwnersOf().get(userDataDirAbs);
+    if (firstOwner !== undefined && firstOwner !== nsKey) {
+      // 登记一致性 GC(占用真值 = 在世浏览器句柄,登记表只是索引):占用方 ns 已无
+      // 在世句柄认领该目录(浏览器崩溃/外部关闭走断连自愈,登记未及释放)→ 直接
+      // 摘除僵尸登记,不做驱逐也不报错 —— 目录实际是空闲的,SingletonLock 已随
+      // Chromium 死亡变 stale,下面的 reclaim 路径可自然放行。
+      const firstOwnerNs = namespacesOf().get(firstOwner);
+      if (firstOwnerNs === undefined) {
+        debugLog(`登记一致性:占用方 ${shortNs(firstOwner)} 已不在注册表,摘除僵尸登记 ${userDataDirAbs}`);
+        userDataDirOwnersOf().delete(userDataDirAbs);
+      } else {
+        releaseUnclaimedUserDataDirs(firstOwnerNs);
       }
-      // 驱逐成功 → 占用登记已释放,继续正常启动;closeNamespace 在 await 窗口内
-      // 被并发在途调用中止时占用保留 → 落回结构化错误(owner 取当前值防漂移)
-      const stillOwner = userDataDirOwnersOf().get(userDataDirAbs);
-      if (stillOwner !== undefined && stillOwner !== nsKey) {
-        const err = new Error(
-          `dsh-browser: 持久化目录 ${userDataDirAbs} 正被会话 ${shortNs(stillOwner)} 使用,无法并行启动同一 userDataDir` +
-            `(Chromium 单例锁会互踢)。三条出路:1) 为并发会话配置独立的 profiles.userDataDir(登录态各自隔离);` +
-            `2) 设 scope:"shared" 全局单桶,多会话串行共用同一浏览器;` +
-            `3) 错峰使用 —— 先让对方会话 browser_close 释放目录后再启动`,
-        ) as Error & { code: string; occupiedBy: string; userDataDir: string };
-        err.code = "userDataDirOccupied";
-        err.occupiedBy = stillOwner;
-        err.userDataDir = userDataDirAbs;
-        throw err;
+      const owner = userDataDirOwnersOf().get(userDataDirAbs);
+      if (owner !== undefined && owner !== nsKey) {
+        // 目录占用自愈(决策点 D1/D4):占用方多数是其他会话用完没关的空闲浏览器
+        // (Reaper TTL 默认 30 分钟,期间新会话全被阻塞)。满足「无人工挂起 +
+        // 无在途调用 + idle ≥ 宽限(默认 5 分钟,不超过 idleTtlMs)」先驱逐再启动;
+        // 任一保护条件命中则维持下方结构化错误(occupantLines 有在途/挂起明细)。
+        const ownerNs = namespacesOf().get(owner);
+        if (ownerNs !== undefined && evictableNamespace(ownerNs, Date.now(), dirEvictGraceMs(config))) {
+          debugLog(`目录占用自愈:会话 ${shortNs(nsKey)} 驱逐空闲占用方 ${shortNs(owner)} 释放 ${userDataDirAbs}`);
+          await closeNamespace(ownerNs).catch(() => {});
+        }
+        // 驱逐成功 → 占用登记已释放,继续正常启动;closeNamespace 在 await 窗口内
+        // 被并发在途调用中止时占用保留 → 落回结构化错误(owner 取当前值防漂移)
+        const stillOwner = userDataDirOwnersOf().get(userDataDirAbs);
+        if (stillOwner !== undefined && stillOwner !== nsKey) {
+          const err = new Error(
+            `dsh-browser: 持久化目录 ${userDataDirAbs} 正被会话 ${shortNs(stillOwner)} 使用,无法并行启动同一 userDataDir` +
+              `(Chromium 单例锁会互踢)。三条出路:1) 为并发会话配置独立的 profiles.userDataDir(登录态各自隔离);` +
+              `2) 设 scope:"shared" 全局单桶,多会话串行共用同一浏览器;` +
+              `3) 错峰使用 —— 先让对方会话 browser_close 释放目录后再启动`,
+          ) as Error & { code: string; occupiedBy: string; userDataDir: string };
+          err.code = "userDataDirOccupied";
+          err.occupiedBy = stillOwner;
+          err.userDataDir = userDataDirAbs;
+          throw err;
+        }
       }
     }
   }
@@ -530,6 +545,20 @@ export async function launchProfile(name: string, config: BrowserConfig): Promis
         state.channel = options.channel ?? options.executablePath ?? "bundled";
         // 启动成功后登记目录占用(跨 ns 冲突检测数据源;closeNamespace 时释放)
         if (userDataDirAbs !== "") userDataDirOwnersOf().set(userDataDirAbs, nsKey);
+        // 登记跨进程占用账本(30s 心跳,空闲宽限后他进程可接管;断连/关闭时注销)。
+        // pid 必须是 Chromium 子进程 —— 竞争方拿 SingletonLock 解析出的**浏览器** pid
+        // 来比对账本,写宿主 pid 会让接管判据永不命中。Playwright 句柄优先
+        // (browser.process() 运行时存在但公开类型未声明 → 结构化窄类型访问;可选调用
+        // 兼容测试的最小 mock),不可用回落锁探活(竞争方同一来源,天然一致);仍取
+        // 不到则不登记账本(竞争方回落 owned 报错,安全方向,行为不劣于无账本)。
+        if (userDataDirAbs !== "") {
+          const browser = state.context.browser?.() ?? null;
+          const browserPid =
+            (browser as { process?: () => { pid?: number } | null } | null)?.process?.()?.pid ?? null;
+          const lock = browserPid === null ? probeSingletonLock(userDataDirAbs) : null;
+          const leasePid = browserPid ?? (lock !== null && lock.state === "held" ? lock.pid : null);
+          if (leasePid !== null) acquireLease(userDataDirAbs, nsKey, name, leasePid);
+        }
         state.launchedUserDataDir = userDataDirAbs !== "" ? userDataDirAbs : undefined;
         return;
       }
@@ -733,7 +762,10 @@ export async function tabList() {
 }
 
 /** 清空一个 profile 状态的句柄与标签表(不断言 close,供断连自愈与关闭路径共用)。
- * 不改 launchedUserDataDir:目录认领的释放由 releaseUnclaimedUserDataDirs 统一判定。 */
+ * 不改 launchedUserDataDir:目录认领的释放由 releaseUnclaimedUserDataDirs 统一判定。
+ * 同步注销跨进程占用账本:浏览器句柄消亡(崩溃/外部关闭/主动关闭)即释放,
+ * 不等 Reaper/驱逐路径 —— 否则账本 touchedAt 停在旧值,竞争方要等满宽限才能接管
+ * 一个实际已空闲的目录。非本进程名下的账本(releaseLease 内部判定)不动。 */
 function resetProfileStateHandles(state: ProfileState): void {
   state.browser = null;
   state.context = null;
@@ -741,6 +773,7 @@ function resetProfileStateHandles(state: ProfileState): void {
   state.tabMeta?.clear();
   state.activeId = null;
   state.counter = 0;
+  if (state.launchedUserDataDir !== undefined) releaseLease(state.launchedUserDataDir);
 }
 
 /** 释放本 ns 名下、且已无在世浏览器认领的 userDataDir 占用。 */

@@ -3,6 +3,9 @@
 > 状态：✅ 已实施（2026-11-19,TASK-038/039/040 全部落地,605 用例全绿）
 > 关联任务：TASK-038（进程内占用自愈）、TASK-039（SingletonLock 残留自愈）、TASK-040（错误结构化）、TASK-041（回归与文档）
 > 关联设计：`multi-session-isolation.md` 6.4（决策点 D3：v1 报错 vs 池化，池化仍为 P3 预留）
+>
+> **增补(2026-12-08,第 8 节)**:线上仍高频出现「profile 被另一个会话的 Chrome 占用」,
+> 补齐两级自愈的两个留白 —— 跨进程空闲接管(占用账本)与进程内僵尸登记 GC,见 §8。
 
 ## 0. 问题与目标
 
@@ -199,3 +202,71 @@ TASK-038（约半天）→ TASK-039（约 1 天，注入点 + 跨平台）→ TA
    而不是永久报 `activeTabClosed`。
 6. `browser_profile use` 切换：旧 profile 的浏览器应被关闭、其 userDataDir 占用释放；
    另一个会话借用该目录时不应把当前 profile 的浏览器连带驱逐。
+
+---
+
+## 8. 增补(2026-12-08):跨进程空闲接管(占用账本) + 僵尸登记 GC
+
+### 8.0 残留问题(0.13 上线后用户实测仍高频复现)
+
+| 场景 | 0.13 行为 | 症结 |
+|---|---|---|
+| 跨进程冲突,占用方是**另一个存活实例**的会话 | `orphanVerdict=owned` → 结构化报错(D9 红线) | 占用方会话多数早已空闲,但「对方是否活跃」跨进程不可见 —— 进程内有 5 分钟空闲驱逐,跨进程只能干等,**每次都要人工介入** |
+| 进程内,占用方浏览器**已崩溃/外部关闭** | 断连自愈只清句柄,`userDataDirOwners` 登记残留 → 后续会话查到占用 | 占用真值已消失(锁随 Chromium 死亡变 stale),却要等驱逐宽限(5min)或 Reaper(30min);占用方不可驱逐(挂起/在途)时**误报 occupied** |
+
+### 8.1 自愈三:跨进程空闲接管(占用账本,`session/lease.ts`)
+
+把「占用方是否活跃」变成跨进程可见信号:launch 成功后在 userDataDir 内写
+`dsh-browser-lease.json`(`{v:1, pid, host, nsKey, profile, startedAt, touchedAt}`,
+临时文件 + rename 原子落盘);持有方进程 30s 心跳,并在 noteToolStart / 人工挂起
+登记时即时推进(保护信标),**仅在会话活跃或受保护(人工挂起/在途调用/idle<30s)
+时推进 touchedAt** —— 与进程内驱逐口径互补:空闲中的会话不再推进,竞争方按
+`now - touchedAt ≥ DIR_EVICT_GRACE_MS` 判可接管。信标把「占用方恰在宽限临界恢复
+活动」的保护盲窗从心跳周期(30s)压到竞争方「读判 → TERM」之间的毫秒级。
+
+**pid 同源不变量(评审 C1)**:账本 pid 必须是 Chromium 子进程 —— 竞争方按
+SingletonLock 解析出的**浏览器** pid 比对账本,写宿主 pid 会让接管判据永不命中。
+取值:Playwright `browser.process()` 优先(公开类型未声明,结构化窄类型访问),
+回落锁探活(与竞争方同一来源,天然一致);仍取不到则不登记账本(竞争方回落
+owned,安全方向)。曾有实现误写宿主 pid、测试用假 pid 把「锁持有者」与「账本
+写入者」捏合成同一进程而全绿 —— 回归守卫:lifecycle 用例注入「存活且 ≠ 宿主」的
+浏览器 pid,断言 `lease.pid === 浏览器子进程 pid`。
+
+接管点:`reclaimStaleSingleton` 的 `owned` 分支(孤儿判定之前命令行归属验证之后),
+账本满足「本机 + pid 与锁 pid 一致 + 空闲 ≥ 宽限(可经 `idleGraceMs` 注入)」→
+放行既有 TERM→KILL 路径。竞争方多进程并发接管时互斥由 SingletonLock 本身兜底
+(输家的候选循环失败走 L558 结构化兜底,不排队仍是既定非目标)。已知残留竞态
+(ms 级,概率可忽略,后果同为「对端冷启重试」):① 竞争方「读账本判空闲 → TERM」
+窗口内占用方会话恰好恢复活动(信标已把窗口压到毫秒级);② pid 精确复用 + 竞争方
+恰在「新锁已建、新账本未写」的窗口读账本,采信旧一代账本。两者后果均为被杀方走
+既有断连自愈重置句柄、下次调用冷启重试,与进程内驱逐的「输家冷启」语义一致。
+`releaseLease` 按 pid + startedAt 比对代际:被接管方晚到的断连事件不会误删接管方
+刚写入的新账本。
+
+安全边界(账本只是**附加**判据,不能扩大 kill 面):
+- kill 目标仍是锁 pid,且必须先通过精确 `--user-data-dir=` token + Chromium 家族验证;
+- 账本缺失/损坏/未知版本/非本机 host/pid 与锁不一致 → 一律回落 `owned` 报错;
+- 人工挂起(登录等待等)期间心跳持续推进 → 正在等用户操作的会话**不可能**被跨进程接管;
+- TERM 超时→KILL、PID 复用校验、跨主机拒绝等既有判据全部不变。
+
+接线:`index.ts` 插件启动 `startLeaseHeartbeat()`(卸载停表);`mcp.ts` stdio 启动/停机同语义;
+`resetProfileStateHandles`(断连自愈与关闭路径共用)同步注销账本 —— 句柄消亡即释放,
+不留给 Reaper。`doctor` singleton-lock 检查展示持有方会话/空闲时长,接管时机可预测。
+
+### 8.2 自愈四:进程内占用登记僵尸 GC
+
+`launchProfile` 占用检查入口:占用方 ns **无在世句柄认领该目录**
+(复用 `releaseUnclaimedUserDataDirs` 的 claimed 谓词)或 ns 已不在注册表 →
+直接摘登记放行,不驱逐也不报错。驱逐/结构化错误路径仅在「确有在世句柄」时触达,
+既有测试(挂起/在途/宽限内保护)语义不变。
+
+### 8.3 测试
+
+- `test/lease.test.ts`(新):acquire/release 文件形状与 owned 映射、心跳活跃判定
+  (最近触碰/挂起/在途推进,空闲不推进)、`idleLeasePid` 矩阵(宽限/pid/主机/损坏)。
+- `test/singleton-lock.test.ts` 增补:账本空闲→放行回收(含 KILL 兜底)、新鲜/无/损坏/
+  pid 不符/异主机账本→维持 owned 且零信号。
+- `test/lifecycle.test.ts` 增补:僵尸登记 GC 三例(崩溃后登记残留→直接成功;
+  在世句柄→保护路径照旧;孤儿登记→摘除放行)。
+- 全量 660 用例 + typecheck/lint/build 四闸门通过(含 12-09 代码评审轮:C1 pid 同源修复与
+  回归守卫、R1 账本字段全量校验、N3 保护信标、N4 release 代际比对、doctor 账本展示用例)。

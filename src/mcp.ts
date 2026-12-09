@@ -27,6 +27,7 @@ import { browserSystemPrompt } from "./lib/prompts.js";
 import { registerTools } from "./browser/register.js";
 import { setDoctorProbe } from "./browser/tools.js";
 import { closeBrowser, sweepScreenshotDir, setInteractivePanelPresent } from "./browser/session.js";
+import { startLeaseHeartbeat, stopLeaseHeartbeat } from "./browser/session/lease.js";
 import { loadRecordings } from "./browser/recordings.js";
 import type { ReefContext, PlainToolDefinition, ToolRunContext } from "./lib/types.js";
 import type { BrowserConfig } from "./browser/types.js";
@@ -297,6 +298,8 @@ export async function main(): Promise<void> {
   sweepTimer.unref?.();
 
   const server = createBrowserMcpServer(config);
+  // 跨进程占用账本心跳:与插件宿主同一语义,空闲宽限后并发进程可自动接管。
+  startLeaseHeartbeat();
   const transport = new StdioServerTransport();
 
   let exiting = false;
@@ -304,6 +307,7 @@ export async function main(): Promise<void> {
     if (exiting) return;
     exiting = true;
     clearInterval(sweepTimer);
+    stopLeaseHeartbeat();
     try {
       // closeBrowser 可能被卡死的浏览器挂住,外层 5s race 兜底。
       await Promise.race([closeBrowser(), delay(5_000)]);

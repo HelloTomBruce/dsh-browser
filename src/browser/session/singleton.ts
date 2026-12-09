@@ -19,6 +19,7 @@ import { execFile } from "node:child_process";
 import { existsSync, readFileSync, readlinkSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
+import { idleLeasePid } from "./lease.js";
 
 // ---------------------------------------------------------------------------
 // 探活:锁读取 + 指向进程存活判定(doctor 与 launch 共用)
@@ -237,6 +238,11 @@ export interface ReclaimOptions {
   intervalMs?: number;
   /** 平台(测试注入;默认 process.platform)。 */
   platform?: NodeJS.Platform;
+  /**
+   * 跨进程空闲接管的账本空闲宽限(默认 DIR_EVICT_GRACE_MS;测试注入小值)。
+   * 仅影响「锁被存活非孤儿进程持有」时是否依据占用账本放行回收,不影响孤儿路径。
+   */
+  idleGraceMs?: number;
 }
 
 /** 拒绝回收的原因码(决定错误文案里的「该做什么」,不同原因出路完全不同)。 */
@@ -272,8 +278,9 @@ function adviceOf(code: SingletonLockReasonCode, pid: number): string {
   switch (code) {
     case "owned":
       return (
-        "这不是残留:该进程仍被另一个 DSH/MCP 实例使用,**请勿 kill**。出路:" +
-        "给它或本实例配置独立的 profiles.userDataDir(或 DSH_BROWSER_USER_DATA_DIR);" +
+        "这不是残留:该进程仍被另一个实例使用,**请勿 kill**。" +
+        "若对方会话已空闲 ≥5 分钟,本方下次启动会依据占用账本自动接管(无需人工);" +
+        "仍冲突说明对方正在活跃使用 —— 出路:给它或本实例配置独立的 profiles.userDataDir(或 DSH_BROWSER_USER_DATA_DIR);" +
         "或设 scope:\"shared\" 串行共用;或让对方会话 browser_close 后再试"
       );
     case "owner-mismatch":
@@ -371,7 +378,9 @@ async function orphanVerdict(p: SingletonProbe, pid: number): Promise<"orphan" |
  * 启动前自愈:无锁/stale 锁(死进程)直接放行(Chromium 启动自动接管 stale 锁);
  * 锁被存活进程持有时需连续通过四道判据才回收:
  *   1) 平台支持(D3) 2) 归属正确(命令行 token 归一相等 + Chromium 家族)
- *   3) 确属孤儿(D9) 4) 校验期间 PID 未被复用(Q5)
+ *   3) 确属孤儿(D9;owned 例外 —— 占用账本证明对方会话已空闲 ≥ 宽限时,
+ *      跨进程空闲接管放行,政策与进程内空闲驱逐对称,见 session/lease.ts)
+ *   4) 校验期间 PID 未被复用(Q5)
  * 任一不过 → 抛 code=singletonLockOccupied(按原因给出不同出路,见 adviceOf)。
  */
 export async function reclaimStaleSingleton(userDataDir: string, opts: ReclaimOptions = {}): Promise<ReclaimOutcome> {
@@ -397,7 +406,15 @@ export async function reclaimStaleSingleton(userDataDir: string, opts: ReclaimOp
   if (!isChromiumFamilyCommand(cmd) || !ownsProfileDir(cmd, abs)) throw fail("owner-mismatch");
   // 3) 孤儿判定(D9):另一个存活实例正在用的浏览器同样满足上面两条,杀它会让对端失败
   const verdict = await orphanVerdict(p, pid);
-  if (verdict === "owned") throw fail("owned");
+  if (verdict === "owned") {
+    // 跨进程空闲接管(占用账本,session/lease.ts):非孤儿 = 对方宿主进程还活着,
+    // 但其会话可能早已空闲 —— 账本 touchedAt 空闲 ≥ 宽限且 pid 与锁 pid 一致时,
+    // 套用与进程内完全相同的「空闲占用方驱逐」政策放行回收。宽限取常量(缺省
+    // DIR_EVICT_GRACE_MS,不随本进程 idleTtlMs 收窄 —— 跨进程读不到对方配置,取保守值)。
+    // 账本缺失/解析失败/非本机/pid 不符 → 维持 owned 报错(安全方向)。
+    const lease = idleLeasePid(abs, pid, Date.now(), opts.idleGraceMs);
+    if (lease === null) throw fail("owned");
+  }
   if (verdict === "unknown") throw fail("orphan-unknown");
 
   // 4) 发信号前复核 PID 身份(Q5):读命令行到此刻可能已隔数秒,防 PID 复用误杀
