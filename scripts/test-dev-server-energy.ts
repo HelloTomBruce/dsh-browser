@@ -119,7 +119,7 @@ async function main() {
     await runStep("3. [可见性仲裁] 存在同名隐藏下拉时，browser_click 优先命中可见下拉项", async () => {
       // 在修改前，click .ant-dropdown-menu-item 会命中隐藏的第一个节点 (城市下拉的 3300) 导致 "Element is not visible"
       // 在修改后，应自动跳过隐藏节点，精准点击处于可见状态的 "2026-10-20"
-      const clickRes = await fetchJson("/click", {
+      await fetchJson("/click", {
         method: "POST",
         body: JSON.stringify({
           selector: ".ant-dropdown-menu-item",

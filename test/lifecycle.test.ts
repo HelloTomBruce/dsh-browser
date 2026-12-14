@@ -133,6 +133,40 @@ describe("userDataDir 跨 ns 占用检测", () => {
     expect(userDataDirOwnersOf().get(DIR_1)).toBe(NS_1);
   });
 
+  it("并发启动同一目录:per-directory 互斥串行化,后到方拿 userDataDirOccupied 而非竞态玄学错误", async () => {
+    // 两 ns 同 tick 并发启动(不经 await 交错):互斥保证 NS_2 进入临界区时
+    // NS_1 的占用登记已写入 → 结构化错误,而非双方都通过检查点的 TOCTOU 竞态
+    const [first, second] = await Promise.all([
+      runInNs(NS_1, () =>
+        launchProfile("default", persistent(DIR_1)).then(
+          () => "ok" as const,
+          (e) => e,
+        ),
+      ),
+      runInNs(NS_2, () =>
+        launchProfile("default", persistent(DIR_1)).then(
+          () => "ok" as const,
+          (e) => e,
+        ),
+      ),
+    ]);
+    // 恰好一方成功持有目录(互斥串行化保证,不是随机竞态结果)
+    const outcomes = [first, second];
+    const okCount = outcomes.filter((r) => r === "ok").length;
+    expect(okCount).toBe(1);
+    const winner = outcomes.indexOf("ok") === 0 ? NS_1 : NS_2;
+    const loser = outcomes.indexOf("ok") === 0 ? NS_2 : NS_1;
+    expect(userDataDirOwnersOf().get(DIR_1)).toBe(winner);
+    // 败者拿结构化错误,含出路指引(不是 ProcessSingleton 玄学)
+    const err = outcomes[outcomes.indexOf("ok") === 0 ? 1 : 0] as Error & { code?: string; occupiedBy?: string };
+    expect(err).toBeInstanceOf(Error);
+    expect(err.code).toBe("userDataDirOccupied");
+    expect(err.occupiedBy).toBe(winner);
+    expect(err.message).toContain(shortNs(winner));
+    // 败者不登记占用、无浏览器句柄
+    expect(nsOf(loser).profiles.get("default")?.browser ?? null).toBeNull();
+  });
+
   it("不同目录互不冲突;非持久化启动不登记占用", async () => {
     await runInNs(NS_1, () => launchProfile("default", persistent(DIR_1)));
     await expect(
