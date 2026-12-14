@@ -16,7 +16,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ToolRunContext } from "../../lib/types.js";
 import type { BrowserConfig, FormField, NamedContext, ProfileState, SelectorHint } from "../types.js";
-import { autoProfileNameOf } from "./profile.js";
+import { AUTO_PROFILE_PREFIX, autoProfileNameOf } from "./profile.js";
+
+/** 调试日志(与 session.ts debugLog 同款:DSH_BROWSER_DEBUG=1 时输出 stderr)。 */
+export function debugLog(msg: string): void {
+  if (process.env.DSH_BROWSER_DEBUG) console.error(`[dsh-browser] ${new Date().toISOString()} ${msg}`);
+}
 
 /** 命名空间 key:DSH SessionId 原文,或 "shared"。 */
 export type NsKey = string;
@@ -107,6 +112,11 @@ export interface NsRecording {
   lastRecording: TestCall[] | null;
   /** 最近一次 agent DOM 操作时间戳(工具回声去重窗口基准;原 lastAgentActionAt)。 */
   lastAgentActionAt: number;
+  /**
+   * 操作轨迹 buffer(按会话隔离;原 recorder.ts 模块级单例 testLog —— 迁移前
+   * 多会话并发时互相冲刷 500 条上限且查询串台,违背隔离承诺)。
+   */
+  testLog: TestCall[];
 }
 
 /** 一个调用方会话的浏览器状态命名空间。 */
@@ -187,7 +197,7 @@ export function nsOf(key: NsKey = currentNsKey()): Namespace {
         pendingPick: null,
         toolInFlight: 0,
       },
-      recording: { steps: null, lastRecording: null, lastAgentActionAt: 0 },
+      recording: { steps: null, lastRecording: null, lastAgentActionAt: 0, testLog: [] },
       createdAt: Date.now(),
       lastTouchAt: Date.now(),
     };
@@ -238,11 +248,23 @@ export { autoProfileNameOf, autoProfileUserDataDir, effectiveUserDataDir, profil
 export function applyProfileBinding(nsKey: NsKey, config: BrowserConfig | undefined): void {
   const ns = nsOf(nsKey);
   if (ns.profilePinned) return;
+  const autoOn = config?.autoProfile === true && config.scope !== "shared" && nsKey !== SHARED_NS;
   // 已有活浏览器时不改绑:改绑只是换指针,旧浏览器不会关闭 —— 会留下看不见的
   // 第二只浏览器并继续占着它的 userDataDir(直到 Reaper 回收)。配置变更的
   // 正规路径是 index.ts 的 LAUNCH_CONFIG_KEYS(改动即关闭旧浏览器)后再绑定。
-  if ([...ns.profiles.values()].some((ps) => ps.browser !== null || ps.context !== null)) return;
-  if (config?.autoProfile === true && config.scope !== "shared" && nsKey !== SHARED_NS) {
+  if ([...ns.profiles.values()].some((ps) => ps.browser !== null || ps.context !== null)) {
+    // autoProfile 会话静默退出隔离的可观测化(P4):auto 开启但 currentProfile
+    // 是非 auto 手动 profile(如显式 open 了 default),后续调用不会再改绑,
+    // 该会话从此与其他会话共用目录 —— 不打日志就是无感退化,违背隔离预期。
+    if (autoOn && !ns.currentProfile.startsWith(AUTO_PROFILE_PREFIX)) {
+      debugLog(
+        `autoProfile 会话 ${shortNs(nsKey)} 已绑定手动 profile "${ns.currentProfile}" 且有活浏览器,` +
+          `自动隔离不再生效(目录不派生)。出路:browser_close 后自动落回 auto profile,或显式 browser_profile use 保持现状`,
+      );
+    }
+    return;
+  }
+  if (autoOn) {
     ns.currentProfile = autoProfileNameOf(nsKey);
     return;
   }

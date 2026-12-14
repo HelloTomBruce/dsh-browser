@@ -40,13 +40,16 @@ export function lastRecordingOf(): TestCall[] | null {
   return nsOf().recording.lastRecording;
 }
 
-/** 操作轨迹(全局,记录 currentProfile;上限 500 条)。 */
-const testLog: TestCall[] = [];
+/** 操作轨迹(按命名空间隔离,记录 currentProfile;上限 500 条)。 */
+function testLogOfNs(): TestCall[] {
+  return nsOf().recording.testLog;
+}
 
 /** 操作轨迹追加(同时写入当前命名空间的录制 buffer,排除 record/replay 自身)。返回存入的调用对象(供调用方补 meta)。 */
 export function recordCall(call: TestCall): TestCall {
-  testLog.push(call);
-  if (testLog.length > 500) testLog.shift();
+  const log = testLogOfNs();
+  log.push(call);
+  if (log.length > 500) log.shift();
   const recording = nsOf().recording;
   if (recording.steps !== null && call.tool !== "browser_record" && call.tool !== "browser_replay") {
     recording.steps.push(call);
@@ -55,13 +58,13 @@ export function recordCall(call: TestCall): TestCall {
   return call;
 }
 
-/** 操作轨迹(按时间倒序,最新在前)。 */
+/** 操作轨迹(按时间倒序,最新在前;当前命名空间)。 */
 export function testLogOf(): TestCall[] {
-  return [...testLog].reverse();
+  return [...testLogOfNs()].reverse();
 }
 
 export function clearTestLog(): void {
-  testLog.length = 0;
+  testLogOfNs().length = 0;
 }
 
 

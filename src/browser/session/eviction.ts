@@ -27,7 +27,9 @@ export function dirEvictGraceMs(config: BrowserConfig): number {
 
 /**
  * 可驱逐判定:无人工挂起(用户随时回面板操作)+ 无在途调用(不能从脚下抽走
- * 浏览器)+ idle ≥ graceMs。容量闸传 0(维持「打满即驱逐最久 idle」语义)。
+ * 浏览器)+ idle ≥ graceMs。容量闸(maxBrowsers)与目录占用自愈共用同一宽限
+ * (dirEvictGraceMs,见 session.ts ensureBrowserCapacity):全部太新时容量闸
+ * 改走 maxBrowsersExceeded 结构化报错,不驱逐刚活跃的会话浏览器。
  */
 export function evictableNamespace(ns: Namespace, now: number, graceMs: number): boolean {
   if (hasPendingHumanWait(ns) || ns.collaboration.toolInFlight > 0) return false;

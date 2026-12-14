@@ -14,6 +14,10 @@ import {
   nsIdleMs,
   type NsKey,
 } from "./namespace.js";
+import { autoGcOnce, type AutoGcResult } from "./auto-gc.js";
+import { debugLog } from "./namespace.js";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { BrowserConfig, ProfileState } from "../types.js";
 
 /** Reaper 扫描周期(60s;idleTtlMs 默认 30min,两档都远大于工具调用时长)。 */
@@ -23,6 +27,8 @@ export const REAPER_INTERVAL_MS = 60_000;
 export interface ReapResult {
   /** 本轮被回收的 ns:key 与回收时的 idle 时长。 */
   reaped: { key: NsKey; idleMs: number }[];
+  /** 本轮 auto 目录磁盘 GC 结果(P5;ttl=0 时 removed 恒空)。 */
+  autoGc: AutoGcResult;
 }
 
 /** ns 是否还持有浏览器(纯元数据空壳无需回收)。 */
@@ -43,7 +49,7 @@ function hasLiveBrowser(ns: {
 export async function reapOnce(config: BrowserConfig, now = Date.now()): Promise<ReapResult> {
   const ttl = Number(config.idleTtlMs ?? 1_800_000);
   const reaped: ReapResult["reaped"] = [];
-  if (!(ttl > 0)) return { reaped }; // 0 = 不回收
+  if (!(ttl > 0)) return { reaped, autoGc: { removed: [], skipped: 0 } }; // 0 = 不回收
   for (const ns of namespacesOf().values()) {
     // 双豁免:人工挂起(用户随时回面板操作)与在途调用(toolInFlight——
     // 长时 browser_eval/browser_wait 期间绝不能从脚下抽走浏览器,与容量闸同口径)
@@ -55,7 +61,14 @@ export async function reapOnce(config: BrowserConfig, now = Date.now()): Promise
     // closeNamespace 关浏览器 + 释放 userDataDir 占用,保留注册表条目(冷启语义)
     await closeNamespace(ns).catch(() => {});
   }
-  return { reaped };
+  // autoProfile 目录磁盘 GC(P5):四重保守判据(空闲/无主/无账本/无活锁)下
+  // 删除无主 auto 目录,防止一次性会话的 profile 目录无限累积。失败静默
+  // (下一轮再试),DSH_BROWSER_DEBUG=1 时留痕。
+  const gc = autoGcOnce(join(homedir(), ".dsh-browser", "auto"), now, ttl);
+  if (gc.removed.length > 0) {
+    debugLog(`auto 目录 GC:清理 ${gc.removed.length} 个无主目录(${gc.removed.map((d) => d.split("/").pop()).join(", ")})`);
+  }
+  return { reaped, autoGc: gc };
 }
 
 let reaperTimer: ReturnType<typeof setInterval> | null = null;

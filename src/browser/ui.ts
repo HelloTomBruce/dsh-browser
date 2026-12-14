@@ -81,8 +81,10 @@ export function registerBrowserApi(ctx: ReefContext, base: string) {
         }
         if (path === `${base}/log`) {
           // 操作轨迹:最近 50 次工具调用,按时间倒序。
-          // 展示层截断大字段(script/steps 等超 300 字符截断);
+                  // 展示层截断大字段(script/steps 等超 300 字符截断);
           // 完整 args 保存在录制数据源里,回放不受影响。
+          // testLog 已按命名空间隔离(P1):面板路由无 ALS 上下文 → 只见 shared
+          // 桶轨迹;各会话桶的轨迹随命名空间隔离,不在此聚合(隔离换观测性)。
           sendJson(res, 200, {
             profile: currentProfileOf(),
             calls: testLogOf().slice(0, 50).map((c) => ({ ...c, args: truncateForDisplay(c.args) })),

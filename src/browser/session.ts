@@ -18,7 +18,7 @@ import { clearPageRefs, clearPageMarks, bumpPageNav, markStableNav, noteExternal
 import { HUMAN_BINDING, handleHumanEvent, installHumanRecorder } from "./session/recorder.js";
 import { sessionTracer } from "./session/tracer.js";
 import { screencastManager } from "./session/screencast.js";
-import { nsOf, nsRegistryOf, runInNs, currentNsKey, shortNs, userDataDirOwnersOf, hasPendingHumanWait, nsIdleMs, type Namespace, type NsKey } from "./session/namespace.js";
+import { nsOf, nsRegistryOf, runInNs, currentNsKey, shortNs, userDataDirOwnersOf, hasPendingHumanWait, nsIdleMs, debugLog, type Namespace, type NsKey } from "./session/namespace.js";
 import { probeSingletonLock, reclaimStaleSingleton, singletonLockOccupiedError } from "./session/singleton.js";
 import { acquireLease, releaseLease } from "./session/lease.js";
 import { profileConfig } from "./session/profile.js";
@@ -376,11 +376,6 @@ export function viewportOptionOf(
   );
 }
 
-/** 调试日志(决策点 D4:驱逐/回收等关键自愈决策留痕;DSH_BROWSER_DEBUG=1 时输出 stderr)。 */
-function debugLog(msg: string): void {
-  if (process.env.DSH_BROWSER_DEBUG) console.error(`[dsh-browser] ${new Date().toISOString()} ${msg}`);
-}
-
 /**
  * 并发浏览器容量闸(maxBrowsers,设计文档 6.4):在世浏览器数达到上限时,
  * 逐个驱逐「无人工挂起 + 无在途调用」中 idle 最久的 ns(整 ns 关浏览器并
@@ -392,9 +387,12 @@ async function ensureBrowserCapacity(name: string, nsKey: NsKey, config: Browser
   let live = liveBrowserSlots({ nsKey, profile: name });
   while (live.length >= max) {
     const now = Date.now();
-    // 候选 ns:可驱逐判定(无人工挂起 + 无在途调用,宽限 0 = 打满即逐最久 idle)
+    // 候选 ns:可驱逐判定(无人工挂起 + 无在途调用)。宽限与目录占用自愈共用
+    // dirEvictGraceMs 口径(eviction.ts 决策点 D1/D5):刚活跃(<5min)的会话
+    // 浏览器不驱逐 —— 误驱逐=对方丢标签页/表单状态,误拒=本方一条可重试的
+    // 结构化报错,代价不对称。全部太新 → 走下方 maxBrowsersExceeded 明细报错。
     const candidates = [...new Set(live.map((s) => s.ns))]
-      .filter((ns) => evictableNamespace(ns, now, 0))
+      .filter((ns) => evictableNamespace(ns, now, dirEvictGraceMs(config)))
       .sort((a, b) => nsIdleMs(b, now) - nsIdleMs(a, now)); // 最久 idle 先驱逐
     if (candidates.length === 0) {
       const err = new Error(
@@ -412,7 +410,35 @@ async function ensureBrowserCapacity(name: string, nsKey: NsKey, config: Browser
   }
 }
 
-export async function launchProfile(name: string, config: BrowserConfig): Promise<void> {
+/** per-directory 启动互斥(进程内):目录 → 末尾等待者的 Promise。 */
+const launchLocks = new Map<string, Promise<unknown>>();
+
+/**
+ * launchProfile(对外签名不变):同一 userDataDir 的并发启动串行化。
+ *
+ * 原「检查占用 → launch(数秒) → 登记占用」存在 TOCTOU 窗口:两个 ns 并发启动
+ * 同一目录时都可能在检查点看到「无占用」而双双放行,败者吃 ProcessSingleton
+ * 玄学错误。互斥后等待方进入临界区时**重新执行完整检查**(占用登记此刻已写入),
+ * 落回既有 userDataDirOccupied 结构化错误 —— 检查逻辑不变,只是不再有时间窗。
+ * 非持久化(临时目录)天然互不冲突,不持锁零开销。
+ */
+export function launchProfile(name: string, config: BrowserConfig): Promise<void> {
+  const resolvedDir = profileConfig(config, name).userDataDir;
+  const dir = resolvedDir ? resolve(resolvedDir) : "";
+  if (dir === "") return launchProfileLocked(name, config);
+  const prev = launchLocks.get(dir) ?? Promise.resolve();
+  const run = prev.then(() => launchProfileLocked(name, config));
+  const guard = run.catch(() => {}); // 锁链本身不传播失败,否则后续等待者连锁 reject
+  launchLocks.set(dir, guard);
+  // 清理挂永不 reject 的 guard 上:挂 run.finally 会在失败时再造一个无人接的
+  // rejected promise → unhandledRejection(guard.finally 自身也不会 reject)
+  void guard.finally(() => {
+    if (launchLocks.get(dir) === guard) launchLocks.delete(dir);
+  });
+  return run;
+}
+
+async function launchProfileLocked(name: string, config: BrowserConfig): Promise<void> {
   const pw = await loadPlaywright();
   const state = getProfileState(name);
   const resolved = profileConfig(config, name);
